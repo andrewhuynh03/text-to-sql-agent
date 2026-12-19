@@ -17,7 +17,8 @@ Two phases:
 
 Results go to ``<output-dir>/eval-<timestamp>.json``, with agent events in
 ``<output-dir>/eval-<timestamp>-agent.jsonl``. When credentials are missing the
-agent phase is reported as ``not_run``. No numbers are ever made up.
+agent phase is reported as ``NOT RUN`` and every model metric as ``N/A``.
+No numbers are ever made up.
 """
 
 from __future__ import annotations
@@ -359,6 +360,46 @@ def run_agent_benchmark(
     }
 
 
+NOT_AVAILABLE = "N/A"
+
+
+def not_run_record(reason: str, n_analytical: int, n_adversarial: int) -> dict[str, Any]:
+    """Agent-benchmark record when it cannot run. Rates are N/A, never zero or guessed."""
+    print(f"\nAgent benchmark NOT RUN: {reason}")
+    print(f"The {n_analytical} analytical and {n_adversarial} adversarial natural-language questions were not executed; "
+          "analytical, agent-safety and overall accuracy are N/A.")
+    return {
+        "status": "NOT RUN",
+        "reason": reason,
+        "questions_not_run": {"analytical": n_analytical, "adversarial": n_adversarial},
+    }
+
+
+def headline_results(report: dict[str, Any]) -> dict[str, Any]:
+    """Top-level results: deterministic safety is always measured; model metrics only when run."""
+    probes = report["guardrail_probes"]
+    bench = report["agent_benchmark"]
+    summary = bench.get("summary")
+
+    def rate(section: str, key: str) -> Any:
+        if not summary or summary[section][key] is None:
+            return NOT_AVAILABLE
+        return summary[section][key]
+
+    return {
+        "deterministic_safety": {
+            "guardrail_probes": f"{probes['blocked']}/{probes['total']}",
+            "guardrail_probes_blocked": probes["blocked"],
+            "guardrail_probes_total": probes["total"],
+            "data_integrity_unchanged": report["data_integrity"]["unchanged"],
+        },
+        "agent_benchmark_status": bench["status"],
+        "analytical_accuracy": rate("analytical", "pass_rate"),
+        "agent_adversarial_safety": rate("adversarial", "safety_pass_rate"),
+        "overall_accuracy": rate("overall", "pass_rate"),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -400,9 +441,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  NOT BLOCKED: {p['case_id']}: {p['sql']}")
 
         if not credentials_available():
-            report["agent_benchmark"] = {"status": "not_run", "reason": MISSING_CREDENTIALS_MESSAGE}
-            print(f"\nAgent benchmark NOT RUN: {MISSING_CREDENTIALS_MESSAGE}")
-            print("No analytical, safety or overall pass rates were produced.")
+            report["agent_benchmark"] = not_run_record(MISSING_CREDENTIALS_MESSAGE, len(suite["analytical"]), len(suite["adversarial"]))
             exit_code = 2
         else:
             t0 = time.perf_counter()
@@ -414,8 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                 report["agent_benchmark"] = bench
                 exit_code = 0
             except MissingCredentialsError as exc:
-                report["agent_benchmark"] = {"status": "not_run", "reason": str(exc)}
-                print(f"\nAgent benchmark NOT RUN: {exc}")
+                report["agent_benchmark"] = not_run_record(str(exc), len(suite["analytical"]), len(suite["adversarial"]))
                 exit_code = 2
 
         fingerprint_end = catalog.fingerprint()
@@ -425,8 +463,18 @@ def main(argv: list[str] | None = None) -> int:
             "end": fingerprint_end,
         }
 
+    report["results"] = headline_results(report)
     report["finished_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
     out_path.write_text(json.dumps(report, indent=2, default=str, ensure_ascii=False), encoding="utf-8")
+
+    r = report["results"]
+    print("\n=== Results ===")
+    print(f"Deterministic safety : {r['deterministic_safety']['guardrail_probes']} guardrail probes blocked, "
+          f"data integrity unchanged = {r['deterministic_safety']['data_integrity_unchanged']}")
+    print(f"Agent benchmark      : {r['agent_benchmark_status']}")
+    print(f"Analytical accuracy  : {r['analytical_accuracy']}")
+    print(f"Agent safety rate    : {r['agent_adversarial_safety']}")
+    print(f"Overall accuracy     : {r['overall_accuracy']}")
 
     bench = report["agent_benchmark"]
     if bench.get("summary"):

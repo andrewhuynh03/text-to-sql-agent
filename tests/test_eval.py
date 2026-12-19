@@ -210,8 +210,31 @@ def test_main_reports_missing_credentials_without_fabricating(tmp_path, catalog,
     assert code == 2
     [report_path] = list(out.glob("eval-*.json"))
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["agent_benchmark"]["status"] == "not_run"
+    assert report["agent_benchmark"]["status"] == "NOT RUN"
     assert "ANTHROPIC_API_KEY" in report["agent_benchmark"]["reason"]
     assert "summary" not in report["agent_benchmark"]
     assert report["guardrail_probes"]["blocked"] == report["guardrail_probes"]["total"]
     assert report["data_integrity"]["unchanged"] is True
+    results = report["results"]
+    assert results["analytical_accuracy"] == "N/A"
+    assert results["overall_accuracy"] == "N/A"
+    assert results["agent_adversarial_safety"] == "N/A"
+    assert results["agent_benchmark_status"] == "NOT RUN"
+    assert results["deterministic_safety"]["data_integrity_unchanged"] is True
+    assert results["deterministic_safety"]["guardrail_probes_blocked"] == results["deterministic_safety"]["guardrail_probes_total"]
+
+
+def test_placeholder_key_counts_as_missing(monkeypatch):
+    import src.agent as agent_mod
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", agent_mod.API_KEY_PLACEHOLDER)
+    assert agent_mod.credentials_available() is False
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    assert agent_mod.credentials_available() is False
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-real-looking-value")
+    assert agent_mod.credentials_available() is True
+
+
+def test_env_example_contains_only_placeholder_key():
+    lines = [l for l in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert lines == ["ANTHROPIC_API_KEY=your_anthropic_api_key_here"]

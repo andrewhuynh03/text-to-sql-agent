@@ -108,23 +108,23 @@ TOOLS: list[dict[str, Any]] = [
 
 
 class MissingCredentialsError(RuntimeError):
-    """Raised when no Anthropic credentials can be resolved."""
+    """Raised when no Anthropic API key is available."""
 
 
 MISSING_CREDENTIALS_MESSAGE = (
-    "No Anthropic credentials found. Set ANTHROPIC_API_KEY in your environment or in a "
-    ".env file at the project root (see README), or sign in with `ant auth login`."
+    "ANTHROPIC_API_KEY is not set. An Anthropic API key is required for live "
+    "natural-language-to-SQL generation. Set it in your environment or in a .env file "
+    "at the project root (copy .env.example)."
 )
 
 
+API_KEY_PLACEHOLDER = "your_anthropic_api_key_here"  # value shipped in .env.example
+
+
 def credentials_available() -> bool:
-    """Best-effort check mirroring the SDK's credential resolution order."""
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    if os.environ.get("ANTHROPIC_PROFILE"):
-        return True
-    config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anthropic"
-    return config_dir.is_dir()
+    """True when a real Anthropic API key is configured (env var or loaded from .env)."""
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    return bool(key) and key != API_KEY_PLACEHOLDER
 
 
 # --------------------------------------------------------------------------- #

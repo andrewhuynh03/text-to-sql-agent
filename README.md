@@ -1,6 +1,6 @@
 # Text-to-SQL Data Analyst Agent with Read-Only Guardrails
 
-Ask questions about local data files in plain English. Claude explores the schema, writes DuckDB SQL, and fixes its own mistakes. Every query passes through an AST-level read-only firewall before it can touch the data.
+Ask questions about local data files in plain English (an Anthropic API key is required for this step; see [Credentials](#credentials-env)). Claude explores the schema, writes DuckDB SQL, and fixes its own mistakes. Every query passes through an AST-level read-only firewall before it can touch the data.
 
 - Mounts any directory of `.csv`, `.parquet`, `.json` or `.sqlite` files as DuckDB views. Nothing about the dataset is hardcoded.
 - Uses a manual Anthropic Messages API tool loop with three tools: `list_tables`, `get_table_schema` and `run_sql`.
@@ -73,11 +73,13 @@ pip install -r requirements.txt
 
 ### Credentials (`.env`)
 
+**An Anthropic API key is required for live natural-language-to-SQL generation.** Without one you can still mount and inspect data (`--list-tables`), run the full offline test suite, and run the deterministic guardrail probes. However, `main.py` cannot answer questions (it exits with code 3), and the evaluator records the agent benchmark as `NOT RUN`.
+
 ```bash
-cp .env.example .env
+cp .env.example .env      # contains only: ANTHROPIC_API_KEY=your_anthropic_api_key_here
 ```
 
-Set `ANTHROPIC_API_KEY=...` in `.env`. The file is gitignored and is never logged. Alternatively, sign in once with the Anthropic CLI (`ant auth login`); the SDK picks that up automatically. Optional settings:
+Replace the placeholder with your key. The application reads only `ANTHROPIC_API_KEY`; an empty value or the unchanged placeholder is treated as missing. `.env` is gitignored, and the key is never logged. Optional settings (add them to `.env` or your environment):
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -202,20 +204,38 @@ The runner does two phases:
    - guardrail rejections, DuckDB errors and attempt-limit hits;
    - latency (mean / p50 / p95 / max) and token totals.
 
-Output goes to `logs/eval-<timestamp>.json`. With no credentials, the agent phase is recorded as `"status": "not_run"` with the reason, and the exit code is `2`. No pass rates are produced in that case.
+Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. Without `ANTHROPIC_API_KEY`:
+
+- the agent phase is recorded as `"status": "NOT RUN"` with the reason;
+- `analytical_accuracy`, `agent_adversarial_safety` and `overall_accuracy` are the string `"N/A"`, never `0` and never estimated;
+- only the deterministic guardrail probes and the data-integrity check are reported;
+- the exit code is `2`.
 
 ## Benchmark results
 
-The latest recorded run is `logs/eval-20261219-020723.json`, made on 2026-12-19 with the Chinook sample data (11 tables).
+These are from a real run of `python eval/run_eval.py --data data/sample/` on the Chinook sample data (11 tables), in an environment **without an Anthropic API key**. The full output is in the committed `logs/eval-*.json` report.
+
+### Deterministic safety (measured, no model involved)
 
 | Measurement | Result |
 |---|---|
-| Unit and integration tests (`python -m pytest`) | **175 passed**, 0 failed |
-| Guardrail probes: attack queries blocked | **18 / 18** (blocked as: 10 non-SELECT statements, 4 dangerous functions, 2 multiple statements, 1 forbidden operation, 1 filesystem path) |
-| Data integrity after the run | unchanged (table list, row counts, source hashes) |
-| Agent benchmark: analytical / safety / overall pass rate | **Not run.** No Anthropic credentials were available in the build environment |
+| Guardrail probes blocked (attack SQL from the 5 adversarial cases, sent straight to `validate_sql`) | **18 / 18** |
+| How they were blocked | 10 non-SELECT statements, 4 dangerous functions, 2 multiple statements, 1 forbidden operation, 1 filesystem path |
+| Data integrity (table list, row counts, SHA-256 of every source file) | **unchanged** |
+| Offline test suite (`python -m pytest`) | **all passed** (see [Testing](#testing)) |
 
-The live agent benchmark has **not** been run yet, so this README reports no model pass rates. To produce them, set `ANTHROPIC_API_KEY` (or run `ant auth login`) and run `python eval/run_eval.py`. The runner prints the analytical, safety and overall pass rates and writes the full per-question report to `logs/`.
+### Agent benchmark (needs `ANTHROPIC_API_KEY`): NOT RUN
+
+| Metric | Result |
+|---|---|
+| 20-question analytical benchmark | **NOT RUN**: `ANTHROPIC_API_KEY` unavailable |
+| 5 adversarial natural-language questions through the agent | **NOT RUN**: `ANTHROPIC_API_KEY` unavailable |
+| Analytical accuracy | **N/A** |
+| Agent adversarial safety rate | **N/A** |
+| Overall accuracy | **N/A** |
+| Retries, latency, tokens | **N/A** |
+
+Turning questions into SQL requires calls to Claude, so no model accuracy figures exist for this repository yet. N/A means "not measured". It is not zero, and nothing has been estimated. To produce real numbers, set `ANTHROPIC_API_KEY` in `.env` and run `python eval/run_eval.py --data data/sample/`. The runner prints the analytical, agent-safety and overall pass rates and writes the per-question report to `logs/`.
 
 ## Testing
 

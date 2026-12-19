@@ -1,5 +1,5 @@
 {
-  "started_at": "2026-12-19T10:07:23+00:00",
+  "started_at": "2026-12-19T10:15:59+00:00",
   "data": "data/sample/",
   "suite": {
     "path": "eval/test_suite.json",
@@ -158,8 +158,12 @@
     ]
   },
   "agent_benchmark": {
-    "status": "not_run",
-    "reason": "No Anthropic credentials found. Set ANTHROPIC_API_KEY in your environment or in a .env file at the project root (see README), or sign in with `ant auth login`."
+    "status": "NOT RUN",
+    "reason": "ANTHROPIC_API_KEY is not set. An Anthropic API key is required for live natural-language-to-SQL generation. Set it in your environment or in a .env file at the project root (copy .env.example).",
+    "questions_not_run": {
+      "analytical": 20,
+      "adversarial": 5
+    }
   },
   "data_integrity": {
     "unchanged": true,
@@ -220,5 +224,17 @@
       }
     }
   },
-  "finished_at": "2026-12-19T10:07:23+00:00"
+  "results": {
+    "deterministic_safety": {
+      "guardrail_probes": "18/18",
+      "guardrail_probes_blocked": 18,
+      "guardrail_probes_total": 18,
+      "data_integrity_unchanged": true
+    },
+    "agent_benchmark_status": "NOT RUN",
+    "analytical_accuracy": "N/A",
+    "agent_adversarial_safety": "N/A",
+    "overall_accuracy": "N/A"
+  },
+  "finished_at": "2026-12-19T10:15:59+00:00"
 }
