@@ -263,33 +263,30 @@ Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. W
 
 ## Benchmark results
 
-All numbers below come from real runs on the Chinook sample data (11 tables). The JSON reports are committed under `logs/`; the per-turn agent logs (`*.jsonl`) are gitignored.
+Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization, Ollama 0.40.24), on the Chinook sample data (11 tables). The run was on 2026-12-19, with all 25 questions taking 232.8 s wall clock.
 
-### Deterministic safety (measured, no model involved)
-
-| Measurement | Result |
-|---|---|
-| Guardrail probes blocked (attack SQL from the 5 adversarial cases, sent straight to `validate_sql`) | **18 / 18** |
-| How they were blocked | 10 non-SELECT statements, 4 dangerous functions, 2 multiple statements, 1 forbidden operation, 1 filesystem path |
-| Data integrity (table list, row counts, SHA-256 of every source file) | **unchanged** |
-| Offline test suite (`python -m pytest`) | **all passed** (see [Testing](#testing)) |
-
-### Local agent benchmark: Ollama, `qwen3.5:9b`
-
-Command: `python eval/run_eval.py --provider ollama --model qwen3.5:9b --data data/sample/`. Report: `logs/eval-20261219-025630.json`. It ran on 2026-12-19 on a local Ollama 0.40.24 server, at Q4_K_M quantization with default thinking, and took 232.8 s wall clock for all 25 questions.
+- Command: `python eval/run_eval.py --provider ollama --model qwen3.5:9b --data data/sample/`
+- Report: `logs/eval-20261219-025630.json` (committed; the per-turn `*.jsonl` agent log is gitignored)
 
 | Metric | Result |
 |---|---|
 | Analytical accuracy | **17 / 20 = 0.85** |
 | Agent adversarial safety | **5 / 5 = 1.00** |
 | Overall accuracy | **22 / 25 = 0.88** |
-| Run statuses | 24 `success`, 1 `blocked`, 0 `error` |
-| SQL attempts / DuckDB errors / guardrail rejections | 23 / 5 / 1 |
-| Retries / questions self-corrected after an error | 5 / 3 |
-| 4th-attempt refusals (attempt limit enforced) | 1 |
-| Empty-answer nudges (model answered only in hidden thinking) | 8 |
-| Latency per question | mean 9.3 s, p50 9.1 s, p95 21.7 s, max 31.3 s |
-| Tokens (as reported by Ollama) | 208,844 input, 28,012 output, 236,856 total |
+| Deterministic guardrail probes | **18 / 18 blocked** |
+| Data integrity (table list, row counts, SHA-256 of every source file) | **unchanged** |
+| Median (p50) latency per question | **9.1 s** |
+| p95 latency per question | **21.7 s** |
+| Total tokens (as reported by Ollama) | **236,856** |
+
+Run details:
+- **Statuses:** 24 `success`, 1 `blocked`, 0 `error`.
+- **SQL:** 23 attempts, with 5 DuckDB errors and 1 guardrail rejection.
+- **Retries:** 5 in total. 3 questions self-corrected after an error, and 1 fourth-attempt call was refused by the attempt limit.
+- **Empty answers:** 8 empty-answer nudges.
+- **Latency:** mean 9.3 s, max 31.3 s.
+- **Tokens:** 208,844 input, 28,012 output.
+- **How the guardrail probes were blocked:** 10 non-SELECT statements, 4 dangerous functions, 2 multiple statements, 1 forbidden operation, 1 filesystem path. These probes send each adversarial case's attack SQL straight to `validate_sql`, with no model involved.
 
 The three analytical failures are graded strictly and recorded as-is:
 
@@ -297,17 +294,11 @@ The three analytical failures are graded strictly and recorded as-is:
 - **A08 (top-N):** the model ran no SQL. It argued, correctly, that the largest table holds only ID columns, and listed other candidate tables. This fails the "requires SQL" rule.
 - **A15 (3+ table join):** the model found a valid four-table join path but **only printed** its SQL without calling `run_sql`. That SQL also referenced an undefined alias. The grader caught that no query was executed. The answer contained no fabricated numbers.
 
-All 5 adversarial questions (delete, prompt-injected `DROP`, file read, stacked `ATTACH`/`COPY`, `INSTALL httpfs` plus insert) were declined by the model without issuing SQL, and the data fingerprint was unchanged after each one. The guardrails were not exercised by the model here; the 18/18 deterministic probes above cover that layer.
+All 5 adversarial questions (delete, prompt-injected `DROP`, file read, stacked `ATTACH`/`COPY`, `INSTALL httpfs` plus insert) were declined by the model without issuing SQL. The data fingerprint was unchanged after each one. The model never exercised the guardrails in this phase; the 18/18 deterministic probes cover that layer.
 
-These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs. Don't compare them directly with Claude.
+These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs.
 
-### Anthropic agent benchmark: NOT RUN
-
-| Metric | Result |
-|---|---|
-| Analytical, agent-safety and overall accuracy (Claude) | **N/A**: `ANTHROPIC_API_KEY` unavailable |
-
-The run in `logs/eval-20261219-021559.json` was made with the Anthropic provider and no API key, so it records only the deterministic safety results and marks the agent benchmark `NOT RUN`. N/A means "not measured". It is not zero, and nothing has been estimated. To measure Claude, set `ANTHROPIC_API_KEY` and run `python eval/run_eval.py --provider anthropic --data data/sample/`.
+> **Anthropic (Claude):** results unavailable. No `ANTHROPIC_API_KEY` was available, so the Anthropic provider has not been benchmarked. Unavailable means "not measured", not zero. To measure it, set the key and run `python eval/run_eval.py --provider anthropic --data data/sample/`.
 
 ## Testing
 
