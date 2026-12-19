@@ -12,3 +12,14 @@ pip install -r requirements.txt
 python scripts/fetch_sample_data.py    # downloads Chinook, exports CSVs to data/sample/
 python main.py --data data/sample/     # mounts every file as a DuckDB view and lists them
 ```
+
+## Ask questions (agent)
+
+```bash
+cp .env.example .env                   # then set ANTHROPIC_API_KEY (or run `ant auth login`)
+python main.py                         # interactive session over data/sample/
+python main.py -q "Which 5 genres have the most tracks?" -v
+python -m pytest -q                    # guardrail + offline agent-loop tests
+```
+
+Each run appends structured events to `logs/agent-YYYYMMDD.jsonl`.
