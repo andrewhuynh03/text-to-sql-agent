@@ -379,6 +379,24 @@ class DataCatalog:
             elapsed_ms=round(elapsed_ms, 2),
         )
 
+    def fingerprint(self) -> dict[str, Any]:
+        """Integrity snapshot: mounted tables, row counts and source-file hashes.
+
+        Used by the evaluator to prove adversarial prompts changed nothing.
+        Internal only; never exposed to the model.
+        """
+        import hashlib
+
+        tables = {t["table"]: t["row_count"] for t in self.list_tables()}
+        hashes = {}
+        for path in sorted({t.source_path for t in self._tables.values()}):
+            digest = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+            hashes[path.name] = digest.hexdigest()
+        return {"tables": tables, "source_sha256": hashes}
+
     def close(self) -> None:
         self.con.close()
 
