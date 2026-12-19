@@ -1,0 +1,8 @@
+.env
+__pycache__/
+logs/*.jsonl
+.venv/
+
+# Raw downloaded fixtures (regenerate with scripts/fetch_sample_data.py)
+data/raw/
+.pytest_cache/

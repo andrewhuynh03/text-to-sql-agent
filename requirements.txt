@@ -1,0 +1,5 @@
+anthropic
+duckdb
+sqlglot
+pytest
+python-dotenv
