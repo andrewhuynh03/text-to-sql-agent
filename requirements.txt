@@ -3,3 +3,4 @@ duckdb
 sqlglot
 pytest
 python-dotenv
+ollama

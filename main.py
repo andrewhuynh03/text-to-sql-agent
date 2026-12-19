@@ -5,6 +5,9 @@ Examples:
     python main.py --data path/to/data/              # any dir or .csv/.parquet/.json/.sqlite file
     python main.py -q "Which 5 customers spent the most?"
     python main.py --list-tables                     # show the mounted catalog and exit
+    python main.py --provider ollama -q "..."        # local model via Ollama (no API key)
+
+The provider comes from --provider, else LLM_PROVIDER in .env, else anthropic.
 """
 
 from __future__ import annotations
@@ -28,8 +31,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("-q", "--question", help="Ask one question and exit (otherwise interactive)")
     parser.add_argument("--list-tables", action="store_true", help="Print the mounted catalog and exit")
-    parser.add_argument("--model", help="Override the Claude model (default: claude-opus-5-5 or $ANTHROPIC_MODEL)")
-    parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Effort level")
+    parser.add_argument(
+        "--provider",
+        choices=["anthropic", "ollama"],
+        help="LLM provider (default: $LLM_PROVIDER, else anthropic)",
+    )
+    parser.add_argument(
+        "--model",
+        help="Override the model (anthropic: $ANTHROPIC_MODEL or claude-opus-5-5; "
+        "ollama: $OLLAMA_MODEL or qwen3.5:4b)",
+    )
+    parser.add_argument(
+        "--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Effort level (anthropic only)"
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Show each SQL attempt and guardrail decision")
     return parser.parse_args(argv)
 
@@ -62,6 +76,13 @@ def print_result(result, verbose: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = parse_args(argv)
+    from src.providers import resolve_provider_name
+
+    try:
+        provider_name = resolve_provider_name(args.provider)
+    except ValueError as exc:  # bad LLM_PROVIDER value in .env
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     try:
         catalog = DataCatalog(args.data)
     except (FileNotFoundError, ValueError) as exc:
@@ -73,19 +94,31 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {warning}", file=sys.stderr)
         if args.list_tables:
             print_catalog(catalog, args.data)
+            print(f"Provider: {provider_name} (not contacted; --list-tables needs no model)")
             return 0
 
-        # Imported here so --list-tables works without the API client configured.
-        from src.agent import MissingCredentialsError, SQLAgent, credentials_available
+        # Imported here so --list-tables works without any model backend configured.
+        from src.agent import MissingCredentialsError, SQLAgent
+        from src.providers import MISSING_CREDENTIALS_MESSAGE, credentials_available, make_provider
 
-        if not credentials_available():
-            from src.agent import MISSING_CREDENTIALS_MESSAGE
-
+        if provider_name == "anthropic" and not credentials_available():
             print(f"error: {MISSING_CREDENTIALS_MESSAGE}", file=sys.stderr)
             return 3
+        if args.effort and provider_name != "anthropic":
+            print("warning: --effort applies to the anthropic provider only; ignored.", file=sys.stderr)
 
-        agent = SQLAgent(catalog, model=args.model, effort=args.effort)
-        print(f"Session {agent.session_id} | model {agent.model} | {len(catalog.table_names())} tables | log {agent.logger.path}")
+        provider = make_provider(provider_name, model=args.model, effort=args.effort)
+        if provider_name == "ollama":
+            problem = provider.check_ready()
+            if problem:
+                print(f"error: {problem}", file=sys.stderr)
+                return 3
+
+        agent = SQLAgent(catalog, provider=provider)
+        print(
+            f"Session {agent.session_id} | provider {agent.provider_name} | model {agent.model} | "
+            f"{len(catalog.table_names())} tables | log {agent.logger.path}"
+        )
 
         try:
             if args.question:

@@ -119,7 +119,7 @@ def log_path(tmp_path):
 
 def make_agent(catalog, client, log_path, **kw):
     return SQLAgent(catalog, client=client, model="fake-model", effort="low",
-                    logger=JsonlLogger(log_path), **kw)
+                    logger=JsonlLogger(log_path), provider="anthropic", **kw)
 
 
 def read_log(path: Path) -> list[dict]:

@@ -1,9 +1,12 @@
-"""Self-correcting Text-to-SQL agent on the Anthropic Messages API.
+"""Self-correcting Text-to-SQL agent with pluggable LLM providers.
 
 A manual tool-calling loop with explicit conversation state. No agent framework.
+The model backend is a provider from ``src.providers``: the Anthropic Messages
+API, or a local Ollama server. The loop, tools and safety rules are identical
+for both.
 
 Per user question:
-  * Claude may call ``list_tables``, ``get_table_schema`` and ``run_sql``.
+  * The model may call ``list_tables``, ``get_table_schema`` and ``run_sql``.
   * Every ``run_sql`` call is validated by ``src.guardrails`` *before* anything
     executes. Only approved, normalized SQL reaches DuckDB.
   * Guardrail rejections and DuckDB errors are returned verbatim as
@@ -27,17 +30,29 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-import anthropic
-
 from src.db import DataCatalog, UnknownTableError
 from src.guardrails import DEFAULT_MAX_ROWS, validate_sql
+from src.providers import (  # noqa: F401  (re-exported for callers and tests)
+    ANTHROPIC_DEFAULT_EFFORT as DEFAULT_EFFORT,
+    ANTHROPIC_DEFAULT_MODEL as DEFAULT_MODEL,
+    ANTHROPIC_MAX_TOKENS as MAX_TOKENS,
+    API_KEY_PLACEHOLDER,
+    MISSING_CREDENTIALS_MESSAGE,
+    REFUSAL_FALLBACK_BETA,
+    MissingCredentialsError,
+    ModelTurn,
+    ProviderError,
+    ToolCall,
+    credentials_available,
+    make_provider,
+)
 
-DEFAULT_MODEL = "claude-opus-5-5"
-DEFAULT_EFFORT = "medium"
 MAX_SQL_ATTEMPTS = 3
 MAX_API_TURNS = 12  # hard stop on model round-trips per question
-MAX_TOKENS = 16000
-REFUSAL_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+FINAL_ANSWER_NUDGE = (
+    "Your last reply contained no answer text. Based only on the tool results above, "
+    "write your final answer to the user now. Do not call any more tools."
+)
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 
 # --------------------------------------------------------------------------- #
@@ -103,31 +118,6 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 # --------------------------------------------------------------------------- #
-# Credentials
-# --------------------------------------------------------------------------- #
-
-
-class MissingCredentialsError(RuntimeError):
-    """Raised when no Anthropic API key is available."""
-
-
-MISSING_CREDENTIALS_MESSAGE = (
-    "ANTHROPIC_API_KEY is not set. An Anthropic API key is required for live "
-    "natural-language-to-SQL generation. Set it in your environment or in a .env file "
-    "at the project root (copy .env.example)."
-)
-
-
-API_KEY_PLACEHOLDER = "your_anthropic_api_key_here"  # value shipped in .env.example
-
-
-def credentials_available() -> bool:
-    """True when a real Anthropic API key is configured (env var or loaded from .env)."""
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    return bool(key) and key != API_KEY_PLACEHOLDER
-
-
-# --------------------------------------------------------------------------- #
 # Structured JSONL logging
 # --------------------------------------------------------------------------- #
 
@@ -152,7 +142,9 @@ def redact(value: Any) -> Any:
 class JsonlLogger:
     """Append-only JSONL event log. One JSON object per line."""
 
-    def __init__(self, path: str | Path | None = None, session_id: str | None = None, model: str = ""):
+    def __init__(
+        self, path: str | Path | None = None, session_id: str | None = None, model: str = "", provider: str = ""
+    ):
         if path is None:
             stamp = _dt.datetime.now().strftime("%Y%m%d")
             path = LOG_DIR / f"agent-{stamp}.jsonl"
@@ -160,11 +152,13 @@ class JsonlLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self.model = model
+        self.provider = provider
 
     def log(self, event_type: str, **fields: Any) -> dict[str, Any]:
         record = {
             "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds"),
             "session_id": self.session_id,
+            "provider": self.provider,
             "model": self.model,
             "event_type": event_type,
             **fields,
@@ -231,18 +225,13 @@ class AgentResult:
 # --------------------------------------------------------------------------- #
 
 
-def _block_to_dict(block: Any) -> dict[str, Any]:
-    """Compact, log-friendly view of a response content block."""
-    btype = getattr(block, "type", "unknown")
-    if btype == "text":
-        return {"type": "text", "text": block.text}
-    if btype == "tool_use":
-        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-    return {"type": btype}
-
-
 class SQLAgent:
-    """Manual Messages API tool loop over a ``DataCatalog``."""
+    """Manual tool-calling loop over a ``DataCatalog``, for any provider.
+
+    ``provider`` is ``"anthropic"``, ``"ollama"`` or a provider instance; when
+    omitted, ``$LLM_PROVIDER`` decides (default ``anthropic``). ``client`` is an
+    optional pre-built SDK client for the chosen provider (used by tests).
+    """
 
     def __init__(
         self,
@@ -254,19 +243,23 @@ class SQLAgent:
         max_sql_attempts: int = MAX_SQL_ATTEMPTS,
         max_api_turns: int = MAX_API_TURNS,
         refusal_fallback: bool | None = None,
+        provider: Any | None = None,
     ) -> None:
         self.catalog = catalog
-        self.model = model or os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL)
-        self.effort = effort or os.environ.get("ANTHROPIC_EFFORT", DEFAULT_EFFORT)
-        self.client = client if client is not None else anthropic.Anthropic()
+        if provider is None or isinstance(provider, str):
+            provider = make_provider(
+                provider, client=client, model=model, effort=effort, refusal_fallback=refusal_fallback
+            )
+        self.provider = provider
+        self.provider_name = provider.name
+        self.model = provider.model
+        self.effort = getattr(provider, "effort", None)
         self.logger = logger or JsonlLogger(model=self.model)
         self.logger.model = self.model
+        self.logger.provider = self.provider_name
         self.session_id = self.logger.session_id
         self.max_sql_attempts = max_sql_attempts
         self.max_api_turns = max_api_turns
-        if refusal_fallback is None:
-            refusal_fallback = os.environ.get("AGENT_REFUSAL_FALLBACK", "1").lower() not in {"0", "false", "no"}
-        self.refusal_fallback = refusal_fallback
         # Explicit, append-only conversation state shared across questions in a session.
         self.messages: list[dict[str, Any]] = []
         self.question_number = 0
@@ -293,6 +286,15 @@ class SQLAgent:
 
     def _tool_run_sql(self, tool_input: dict[str, Any], state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         sql = tool_input.get("sql")
+        if not isinstance(sql, str):
+            # No SQL was produced (wrong argument name/type): report it without
+            # consuming one of the SQL attempts.
+            return {
+                "ok": False,
+                "error_type": "invalid_tool_input",
+                "error": f"run_sql requires a string argument 'sql'; got arguments {sorted(tool_input)}.",
+                "attempts_remaining": max(self.max_sql_attempts - state["sql_attempt_count"], 0),
+            }, True
         state["sql_attempt_count"] += 1
         attempt_no = state["sql_attempt_count"]
         remaining = max(self.max_sql_attempts - attempt_no, 0)
@@ -313,9 +315,6 @@ class SQLAgent:
                 "attempt": attempt_no,
                 "attempts_remaining": 0,
             }, True
-
-        if not isinstance(sql, str):
-            sql = "" if sql is None else str(sql)
 
         # 1. Validate BEFORE anything executes.
         verdict = validate_sql(sql, self.catalog.table_names())
@@ -362,6 +361,7 @@ class SQLAgent:
 
         attempt.success = True
         attempt.row_count = result.row_count
+        state["last_result"] = {"columns": result.columns, "rows": result.rows}
         attempt.execution_ms = result.elapsed_ms
         return {
             "ok": True,
@@ -388,30 +388,6 @@ class SQLAgent:
             return self._tool_run_sql(tool_input, state)
         return {"error": f"Unknown tool '{name}'. Available: list_tables, get_table_schema, run_sql."}, True
 
-    # ------------------------------------------------------------- API
-
-    def _create(self) -> Any:
-        params: dict[str, Any] = {
-            "model": self.model,
-            "max_tokens": MAX_TOKENS,
-            # The static tool list + system prompt form a stable, cacheable prefix.
-            "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "tools": TOOLS,
-            "tool_choice": {"type": "auto"},
-            "output_config": {"effort": self.effort},
-            "messages": self.messages,
-        }
-        try:
-            if self.refusal_fallback:
-                return self.client.beta.messages.create(
-                    betas=[REFUSAL_FALLBACK_BETA], fallbacks="default", **params
-                )
-            return self.client.messages.create(**params)
-        except TypeError as exc:
-            if "authentication" in str(exc).lower():
-                raise MissingCredentialsError(MISSING_CREDENTIALS_MESSAGE) from exc
-            raise
-
     # ------------------------------------------------------------- loop
 
     def reset(self) -> None:
@@ -423,17 +399,18 @@ class SQLAgent:
         self.question_number += 1
         qn = self.question_number
         start = time.perf_counter()
-        state: dict[str, Any] = {"sql_attempt_count": 0, "attempts": [], "last_guardrail": None}
+        state: dict[str, Any] = {"sql_attempt_count": 0, "attempts": [], "last_guardrail": None, "last_result": None}
         totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
         tool_calls = 0
         api_turns = 0
+        nudged = False
         answer = ""
         status = "error"
         error: str | None = None
         log = self.logger.log
 
         log("user_question", question_number=qn, question=question)
-        self.messages.append({"role": "user", "content": question})
+        self.messages.append(self.provider.user_message(question))
 
         try:
             while True:
@@ -442,14 +419,13 @@ class SQLAgent:
                     break
                 api_turns += 1
                 t0 = time.perf_counter()
-                response = self._create()
+                turn: ModelTurn = self.provider.create(self.messages, system=SYSTEM_PROMPT, tools=TOOLS)
                 latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-                usage = getattr(response, "usage", None)
-                in_tok = getattr(usage, "input_tokens", 0) or 0
-                out_tok = getattr(usage, "output_tokens", 0) or 0
-                cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-                cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+                in_tok = turn.input_tokens
+                out_tok = turn.output_tokens
+                cache_read = turn.cache_read_input_tokens
+                cache_write = turn.cache_creation_input_tokens
                 totals["input"] += in_tok
                 totals["output"] += out_tok
                 totals["cache_read"] += cache_read
@@ -459,28 +435,26 @@ class SQLAgent:
                     "model_response",
                     question_number=qn,
                     turn=api_turns,
-                    stop_reason=response.stop_reason,
+                    stop_reason=turn.stop_reason,
                     latency_ms=latency_ms,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                     cache_read_input_tokens=cache_read,
                     cache_creation_input_tokens=cache_write,
                     total_tokens=in_tok + out_tok + cache_read + cache_write,
-                    response_model=getattr(response, "model", self.model),
-                    content=[_block_to_dict(b) for b in response.content],
+                    response_model=turn.model,
+                    content=turn.log_content,
                 )
 
-                # Append the full content unchanged (thinking/fallback blocks included).
-                self.messages.append({"role": "assistant", "content": response.content})
-                text = "".join(b.text for b in response.content if getattr(b, "type", "") == "text").strip()
+                self.messages.append(turn.assistant_message)
+                text = turn.text
 
-                if response.stop_reason == "tool_use":
-                    tool_results = []
-                    for block in response.content:
-                        if getattr(block, "type", "") != "tool_use":
-                            continue
+                if turn.stop_reason == "tool_use" and turn.tool_calls:
+                    tool_results: list[tuple[ToolCall, str, bool]] = []
+                    for block in turn.tool_calls:
                         tool_calls += 1
                         t1 = time.perf_counter()
+                        attempts_before = len(state["attempts"])
                         output, is_error = self._execute_tool(block.name, block.input, state)
                         tool_ms = round((time.perf_counter() - t1) * 1000, 2)
                         fields: dict[str, Any] = {
@@ -492,7 +466,7 @@ class SQLAgent:
                             "is_error": is_error,
                             "latency_ms": tool_ms,
                         }
-                        if block.name == "run_sql":
+                        if block.name == "run_sql" and len(state["attempts"]) > attempts_before:
                             attempt = state["attempts"][-1]
                             fields.update(
                                 attempt_number=attempt.attempt,
@@ -514,43 +488,47 @@ class SQLAgent:
                             fields["output"] = output
                         log("tool_call", **fields)
                         tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": json.dumps(output, default=str, ensure_ascii=False),
-                                "is_error": is_error,
-                            }
+                            (block, json.dumps(output, default=str, ensure_ascii=False), is_error)
                         )
-                    # All results for one assistant turn go back in a single user message.
-                    self.messages.append({"role": "user", "content": tool_results})
+                    self.messages.extend(self.provider.tool_result_messages(tool_results))
                     continue
 
-                if response.stop_reason == "pause_turn":
+                if turn.stop_reason == "pause_turn":
+                    continue
+
+                if turn.stop_reason == "end_turn" and not text and not nudged:
+                    # Some local reasoning models put the whole answer in their hidden
+                    # thinking and return empty content. Ask once for the answer itself.
+                    nudged = True
+                    log("empty_answer_nudge", question_number=qn, turn=api_turns)
+                    self.messages.append(self.provider.user_message(FINAL_ANSWER_NUDGE))
                     continue
 
                 answer = text
-                if response.stop_reason == "end_turn":
+                if turn.stop_reason == "end_turn":
                     status = self._derive_status(state["attempts"])
-                elif response.stop_reason == "refusal":
+                elif turn.stop_reason == "refusal":
                     status = "refused"
-                    details = getattr(response, "stop_details", None)
-                    error = f"Model refused ({getattr(details, 'category', None)})."
-                elif response.stop_reason == "max_tokens":
+                    error = f"Model refused ({getattr(turn.stop_details, 'category', None)})."
+                elif turn.stop_reason == "max_tokens":
                     error = "Response hit max_tokens and was truncated."
                 else:
-                    error = f"Unexpected stop_reason: {response.stop_reason}"
+                    error = f"Unexpected stop_reason: {turn.stop_reason}"
                 break
         except MissingCredentialsError:
             log("error", question_number=qn, error=MISSING_CREDENTIALS_MESSAGE, final_status="error")
             raise
-        except anthropic.APIError as exc:
-            error = f"{type(exc).__name__}: {getattr(exc, 'message', str(exc))}"
+        except ProviderError as exc:
+            error = str(exc)
 
         attempts: list[SqlAttempt] = state["attempts"]
         # A retry is any attempt made right after a failed one.
         retries = sum(1 for prev in attempts[:-1] if not prev.success)
         if status == "error" and not answer:
             answer = error or "The agent did not produce an answer."
+        elif not answer:
+            answer = self._fallback_answer(attempts, state["last_result"])
+            error = error or "Model returned no answer text; showing the last query result instead."
 
         result = AgentResult(
             session_id=self.session_id,
@@ -585,6 +563,22 @@ class SQLAgent:
             final_sql=result.final_sql,
         )
         return result
+
+    @staticmethod
+    def _fallback_answer(attempts: list[SqlAttempt], last_result: dict[str, Any] | None) -> str:
+        """Clearly labelled agent-generated answer when the model wrote none."""
+        ok = [a for a in attempts if a.success]
+        if not ok or last_result is None:
+            return "[agent] The model returned no answer text and no query succeeded."
+        lines = [" | ".join(map(str, last_result["columns"]))]
+        lines += [" | ".join(map(str, row)) for row in last_result["rows"][:20]]
+        if len(last_result["rows"]) > 20:
+            lines.append(f"... ({len(last_result['rows'])} rows in total)")
+        return (
+            "[agent] The model returned no answer text. Result of the last successful query:\n"
+            + "\n".join(lines)
+            + f"\n\nSQL: {ok[-1].normalized_sql}"
+        )
 
     @staticmethod
     def _derive_status(attempts: list[SqlAttempt]) -> str:

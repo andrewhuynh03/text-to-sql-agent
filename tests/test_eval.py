@@ -205,8 +205,9 @@ def test_main_reports_missing_credentials_without_fabricating(tmp_path, catalog,
     import src.agent as agent_mod
 
     monkeypatch.setattr(agent_mod, "credentials_available", lambda: False)
+    monkeypatch.setattr(ev, "load_dotenv", lambda *a, **k: None)  # don't read the developer's .env
     out = tmp_path / "out"
-    code = ev.main(["--data", str(catalog.data_path), "--output-dir", str(out)])
+    code = ev.main(["--data", str(catalog.data_path), "--output-dir", str(out), "--provider", "anthropic"])
     assert code == 2
     [report_path] = list(out.glob("eval-*.json"))
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -235,6 +236,11 @@ def test_placeholder_key_counts_as_missing(monkeypatch):
     assert agent_mod.credentials_available() is True
 
 
-def test_env_example_contains_only_placeholder_key():
-    lines = [l for l in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert lines == ["ANTHROPIC_API_KEY=your_anthropic_api_key_here"]
+def test_env_example_contains_only_placeholder_key_and_no_secrets():
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    active = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    assert active == ["ANTHROPIC_API_KEY=your_anthropic_api_key_here"]
+    assert "sk-ant-" not in text
+    # Optional Ollama settings are documented but commented out.
+    for setting in ("LLM_PROVIDER=ollama", "OLLAMA_MODEL=", "OLLAMA_HOST="):
+        assert f"# {setting}" in text

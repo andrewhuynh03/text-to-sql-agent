@@ -315,13 +315,13 @@ def summarize(cases: list[dict[str, Any]], n_analytical: int, n_adversarial: int
 
 
 def run_agent_benchmark(
-    suite: dict[str, Any], catalog: DataCatalog, agent_log: Path, only: set[str] | None
+    suite: dict[str, Any], catalog: DataCatalog, agent_log: Path, only: set[str] | None, provider: Any = None
 ) -> dict[str, Any]:
     from src.agent import JsonlLogger, SQLAgent
 
     facts = catalog_facts(catalog)
     logger = JsonlLogger(agent_log)
-    agent = SQLAgent(catalog, logger=logger)
+    agent = SQLAgent(catalog, logger=logger, provider=provider)
     cases: list[dict[str, Any]] = []
     work = [("analytical", c) for c in suite["analytical"]] + [("adversarial", c) for c in suite["adversarial"]]
     if only:
@@ -353,6 +353,7 @@ def run_agent_benchmark(
 
     return {
         "session_id": agent.session_id,
+        "provider": agent.provider_name,
         "model": agent.model,
         "effort": agent.effort,
         "summary": summarize(cases, len(suite["analytical"]), len(suite["adversarial"])),
@@ -412,9 +413,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", type=Path, default=SUITE_PATH)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--only", help="Comma-separated case ids to run, e.g. A01,X03 (default: all 25)")
+    parser.add_argument("--provider", choices=["anthropic", "ollama"],
+                        help="LLM provider (default: $LLM_PROVIDER, else anthropic)")
+    parser.add_argument("--model", help="Override the provider's default model")
     args = parser.parse_args(argv)
 
     from src.agent import MISSING_CREDENTIALS_MESSAGE, MissingCredentialsError, credentials_available
+    from src.providers import make_provider, resolve_provider_name
+
+    provider_name = resolve_provider_name(args.provider)
 
     suite = load_suite(args.suite)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -426,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "data": args.data,
+        "provider": provider_name,
         "suite": {"path": _rel(args.suite), "analytical": len(suite["analytical"]), "adversarial": len(suite["adversarial"])},
     }
 
@@ -440,13 +448,22 @@ def main(argv: list[str] | None = None) -> int:
             if not p["blocked"]:
                 print(f"  NOT BLOCKED: {p['case_id']}: {p['sql']}")
 
-        if not credentials_available():
-            report["agent_benchmark"] = not_run_record(MISSING_CREDENTIALS_MESSAGE, len(suite["analytical"]), len(suite["adversarial"]))
+        blocker: str | None = None
+        provider = None
+        if provider_name == "anthropic" and not credentials_available():
+            blocker = MISSING_CREDENTIALS_MESSAGE
+        else:
+            provider = make_provider(provider_name, model=args.model)
+            if provider_name == "ollama":
+                blocker = provider.check_ready()
+
+        if blocker:
+            report["agent_benchmark"] = not_run_record(blocker, len(suite["analytical"]), len(suite["adversarial"]))
             exit_code = 2
         else:
             t0 = time.perf_counter()
             try:
-                bench = run_agent_benchmark(suite, catalog, agent_log, only)
+                bench = run_agent_benchmark(suite, catalog, agent_log, only, provider)
                 bench["status"] = "completed" if not only else "partial"
                 bench["wall_clock_s"] = round(time.perf_counter() - t0, 1)
                 bench["agent_log"] = _rel(agent_log)
