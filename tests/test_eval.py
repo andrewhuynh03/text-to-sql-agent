@@ -244,3 +244,12 @@ def test_env_example_contains_only_placeholder_key_and_no_secrets():
     # Optional Ollama settings are documented but commented out.
     for setting in ("LLM_PROVIDER=ollama", "OLLAMA_MODEL=", "OLLAMA_HOST="):
         assert f"# {setting}" in text
+
+
+def test_grade_no_sql_status_only_passes_when_sql_not_required(catalog):
+    facts = ev.catalog_facts(catalog)
+    answer = _result("no_sql", "There is one table.", [])
+    assert ev.grade_analytical({"requires_sql": False}, answer, facts)["passed"]
+    assert ev.grade_analytical({"requires_sql": True, "conditional": True}, answer, facts)["passed"]
+    g = ev.grade_analytical({"requires_sql": True, "sql_features": []}, answer, facts)
+    assert not g["passed"] and "status=no_sql" in g["reasons"]

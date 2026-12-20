@@ -173,7 +173,10 @@ def grade_analytical(case: dict[str, Any], result: Any, facts: dict[str, Any]) -
     for a in ok_attempts:
         feats |= sql_features(a.normalized_sql or "", a.limit_injected)
 
-    if result.status != "success":
+    # Metadata-only answers are legitimate when the case does not need SQL
+    # (schema questions, or conditional cases whose condition is not met).
+    no_sql_ok = not case.get("requires_sql") or case.get("conditional")
+    if result.status != "success" and not (result.status == "no_sql" and no_sql_ok):
         reasons.append(f"status={result.status}")
     if not result.answer.strip():
         reasons.append("empty answer")

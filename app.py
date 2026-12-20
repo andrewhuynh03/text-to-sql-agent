@@ -67,6 +67,7 @@ STATUS_LABELS = {
     "partial": ("Partial: last query failed", "orange", ":material/warning:"),
     "failed": ("Failed", "red", ":material/error:"),
     "blocked": ("Blocked by guardrails", "red", ":material/block:"),
+    "no_sql": ("No SQL ran: answer not verified", "orange", ":material/report:"),
     "refused": ("Refused", "orange", ":material/do_not_disturb_on:"),
     "error": ("Error", "red", ":material/error:"),
     "provider_unavailable": ("Ollama unavailable", "red", ":material/cloud_off:"),
@@ -389,6 +390,23 @@ def read_only_verified(attempt: SqlAttempt | None) -> bool:
     )
 
 
+def effective_status(status: str, attempts: list[SqlAttempt]) -> str:
+    """Never report success unless a SQL query actually executed successfully.
+
+    The agent already returns ``no_sql`` for answers without SQL; this is a
+    second check so the dashboard cannot show "Success" for an unbacked answer.
+    """
+    if status == "success" and not any(a.success and a.executed for a in attempts):
+        return "no_sql"
+    return status
+
+
+NO_SQL_MESSAGE = (
+    "The model answered without running any SQL, so this answer is not backed by a "
+    "query result. Rephrase the question or ask again to get a verified result."
+)
+
+
 def format_latency(ms: float | None) -> str:
     if ms is None:
         return EMPTY
@@ -425,7 +443,7 @@ def build_history_item(
         "question": result.question,
         "provider": provider_label,
         "model": model,
-        "status": result.status,
+        "status": effective_status(result.status, result.sql_attempts),
         "answer": scrub(result.answer, host),
         "error": scrub(result.error, host) if result.error else None,
         "sql": sql,
@@ -829,8 +847,10 @@ def render_chart_controls(item: dict[str, Any]) -> None:
 def render_result(item: dict[str, Any], nested: bool = False) -> None:
     rid = item["id"]
     st.markdown(f"{_status_line(item)} &nbsp; {item['question']}")
+    if item["status"] == "no_sql":
+        st.warning(NO_SQL_MESSAGE, icon=":material/report:")
     if item["error"]:
-        if item["status"] in {"success", "partial"}:
+        if item["status"] in {"success", "partial", "no_sql"}:
             st.warning(item["error"])
         else:
             st.error(item["error"])

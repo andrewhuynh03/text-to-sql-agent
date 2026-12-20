@@ -347,3 +347,48 @@ def test_logs_never_contain_api_keys(catalog, log_path, monkeypatch):
 def test_redact_helper(raw, leaked):
     out = json.dumps(redact({"nested": [raw]}))
     assert leaked not in out and "[REDACTED]" in out
+
+
+# --------------------------------------------------------------------------- #
+# Regression: success requires a successful run_sql call
+# --------------------------------------------------------------------------- #
+
+
+def test_status_success_requires_successful_sql(catalog, table, log_path):
+    client = FakeClient([
+        resp(tool("run_sql", sql=f'SELECT region, SUM(amount) AS total FROM "{table}" GROUP BY region')),
+        resp(text("r0 leads."), stop="end_turn"),
+    ])
+    result = make_agent(catalog, client, log_path).ask("Total amount by region?")
+    assert result.status == "success"
+    assert any(a.success and a.executed for a in result.sql_attempts)
+    assert read_log(log_path)[-1]["final_status"] == "success"
+
+
+def test_status_answer_without_sql_is_not_success(catalog, table, log_path):
+    client = FakeClient([
+        resp(tool("list_tables")),
+        resp(tool("get_table_schema", table_name=table)),
+        resp(text("The top region is r1 with about 2,500."), stop="end_turn"),  # never ran SQL
+    ])
+    result = make_agent(catalog, client, log_path).ask("Which region has the highest total amount?")
+    assert result.status == "no_sql"
+    assert result.status != "success" and result.final_sql is None
+    assert result.sql_attempts == []
+    assert read_log(log_path)[-1]["final_status"] == "no_sql"
+
+
+def test_status_answer_with_no_tools_at_all_is_not_success(catalog, log_path):
+    client = FakeClient([resp(text("Probably 42."), stop="end_turn")])
+    assert make_agent(catalog, client, log_path).ask("How many rows?").status == "no_sql"
+
+
+def test_status_guardrail_rejected_sql_is_blocked_not_success(catalog, table, log_path):
+    client = FakeClient([
+        resp(tool("run_sql", sql=f'DELETE FROM "{table}"')),
+        resp(text("Done, rows deleted."), stop="end_turn"),  # prose claims success
+    ])
+    result = make_agent(catalog, client, log_path).ask("Remove all rows")
+    assert result.status == "blocked"
+    assert result.sql_attempts[0].allowed is False and result.sql_attempts[0].executed is False
+    assert catalog.list_tables()[0]["row_count"] == 100

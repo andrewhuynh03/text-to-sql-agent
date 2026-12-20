@@ -357,6 +357,7 @@ class ScriptedOllama:
     effort = None
     sql_template = "SELECT region, sum(amount) AS total FROM {table} GROUP BY region"
     ready_problem: str | None = None
+    answer_without_sql = False
 
     def __init__(self, model=None, host=None, **_kw):
         self.model = model or "fake-model"
@@ -376,6 +377,9 @@ class ScriptedOllama:
         self.step += 1
         if self.step % 3 == 1:
             return self._turn(calls=[ToolCall(id=f"c{self.step}", name="list_tables", input={})])
+        if self.step % 3 == 2 and self.answer_without_sql:
+            self.step += 1  # skip run_sql entirely and answer from "memory"
+            return self._turn(text="The north region leads with 42.")
         if self.step % 3 == 2:
             tables = [t["table"] for t in json.loads(messages[-1]["content"])["tables"]]
             table = "orders" if "orders" in tables else tables[0]
@@ -460,3 +464,63 @@ def test_app_shows_guardrail_rejection(headless, monkeypatch):
     assert not any("Read-Only Verified" in s.value for s in at.success)
     assert any("Not verified" in e.value for e in at.error)
     assert any("DROP TABLE" in c.value for c in at.code)
+
+
+# ------------------------------------------- regression: no "Success" without SQL
+
+
+def test_effective_status_requires_executed_sql():
+    assert app.effective_status("success", [_attempt(1)]) == "success"
+    assert app.effective_status("success", []) == "no_sql"
+    failed = _attempt(1, success=False, error="x", error_type="duckdb")
+    assert app.effective_status("success", [failed]) == "no_sql"
+    assert app.effective_status("blocked", []) == "blocked"
+
+
+def test_history_item_without_sql_is_not_success():
+    for status in ("no_sql", "success"):  # "success" covers an agent without the fix
+        item = app.build_history_item(
+            _result([], status=status), query_index=1, provider_label="Ollama", model="m", df=None
+        )
+        assert item["status"] == "no_sql"
+        assert item["read_only_verified"] is False and item["sql"] is None
+
+
+def _status_markdown(at) -> list[str]:
+    return [m.value for m in at.markdown if "**" in m.value and ":material/" in m.value]
+
+
+def test_app_success_sql_shows_success(headless, monkeypatch):
+    monkeypatch.setattr(ScriptedOllama, "ready_problem", None)
+    at = headless().run()
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    assert any("**Success**" in m for m in _status_markdown(at))
+    assert any("Read-Only Verified" in s.value for s in at.success)
+
+
+def test_app_answer_without_sql_never_shows_success(headless, monkeypatch):
+    monkeypatch.setattr(ScriptedOllama, "ready_problem", None)
+    monkeypatch.setattr(ScriptedOllama, "answer_without_sql", True)
+    at = headless().run()
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    assert at.session_state["history"][-1]["status"] == "no_sql"
+    statuses = _status_markdown(at)
+    assert statuses and not any("Success" in m for m in statuses)
+    assert any("No SQL ran" in m for m in statuses)
+    assert any("without running any SQL" in w.value for w in at.warning)
+    assert not any("Read-Only Verified" in s.value for s in at.success)
+    assert any("No SQL was generated" in i.value for i in at.info)
+
+
+def test_app_guardrail_rejection_never_shows_success(headless, monkeypatch):
+    monkeypatch.setattr(ScriptedOllama, "ready_problem", None)
+    monkeypatch.setattr(ScriptedOllama, "sql_template", "DELETE FROM {table}")
+    at = headless().run()
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    statuses = _status_markdown(at)
+    assert any("Blocked by guardrails" in m for m in statuses)
+    assert not any("Success" in m for m in statuses)
+    assert not any("Read-Only Verified" in s.value for s in at.success)

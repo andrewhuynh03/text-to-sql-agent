@@ -14,6 +14,8 @@ Per user question:
   * At most ``MAX_SQL_ATTEMPTS`` run_sql calls are honoured; later calls are
     refused without execution and Claude is told to explain the failure.
   * The final status is computed from tool outcomes, never from Claude's prose.
+    ``success`` requires a successful ``run_sql`` call; an answer written
+    without any SQL attempt is ``no_sql``, never ``success``.
 
 Every step is written to a structured JSONL log under ``logs/``.
 """
@@ -48,6 +50,15 @@ from src.providers import (  # noqa: F401  (re-exported for callers and tests)
 )
 
 MAX_SQL_ATTEMPTS = 3
+
+# Final statuses. Only SUCCESS means the answer is backed by a query result.
+SUCCESS = "success"
+PARTIAL = "partial"  # an earlier query worked but the last one failed
+FAILED = "failed"
+BLOCKED = "blocked"
+NO_SQL = "no_sql"  # answered (or declined) without any run_sql attempt
+REFUSED = "refused"
+ERROR = "error"
 MAX_API_TURNS = 12  # hard stop on model round-trips per question
 FINAL_ANSWER_NUDGE = (
     "Your last reply contained no answer text. Based only on the tool results above, "
@@ -197,7 +208,7 @@ class AgentResult:
     session_id: str
     question: str
     question_number: int
-    status: str  # success | failed | blocked | refused | error
+    status: str  # success | partial | failed | blocked | no_sql | refused | error
     answer: str
     sql_attempts: list[SqlAttempt] = field(default_factory=list)
     tool_calls: int = 0
@@ -582,14 +593,22 @@ class SQLAgent:
 
     @staticmethod
     def _derive_status(attempts: list[SqlAttempt]) -> str:
-        """Status from tool outcomes, not from the model's wording."""
+        """Status from tool outcomes, not from the model's wording.
+
+        ``success`` is only possible when a ``run_sql`` call succeeded. With no
+        SQL attempt at all the answer is unverified, whatever the question was:
+        a metadata-only answer (schema questions, answered from list_tables /
+        get_table_schema), a reasoned decline, or a model that skipped the
+        query. All of these are ``no_sql``; callers that accept metadata-only
+        answers (e.g. the benchmark's schema cases) check for it explicitly.
+        """
         if not attempts:
-            return "success"  # metadata-only answer (e.g. schema questions) or a reasoned decline
+            return NO_SQL
         honoured = [a for a in attempts if a.error_type != "attempt_limit"]
         if honoured and honoured[-1].success:
-            return "success"
+            return SUCCESS
         if any(a.success for a in attempts):
-            return "partial"  # an earlier query worked but the last one failed
+            return PARTIAL
         if all(a.error_type in {"guardrail", "attempt_limit"} for a in attempts):
-            return "blocked"
-        return "failed"
+            return BLOCKED
+        return FAILED
