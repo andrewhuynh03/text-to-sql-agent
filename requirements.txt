@@ -4,3 +4,5 @@ sqlglot
 pytest
 python-dotenv
 ollama
+pandas
+plotly
