@@ -1,4 +1,3 @@
-anthropic
 duckdb
 sqlglot
 pytest

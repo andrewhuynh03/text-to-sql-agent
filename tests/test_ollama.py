@@ -1,82 +1,29 @@
 """Offline tests for the Ollama provider, using a fake Ollama client.
 
-The fake returns the real ``ollama`` response types (ChatResponse / Message /
-ToolCall), so parsing is exercised exactly as with a live server, but no
-Ollama server, model download or API key is needed.
+The fake (``tests/ollama_fakes.py``) returns the real ``ollama`` response
+types (ChatResponse / Message / ToolCall), so parsing is exercised exactly as
+with a live server, but no Ollama server or model download is needed.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import sys
 from pathlib import Path
 
 import ollama
 import pytest
-from ollama._types import ChatResponse, Message
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "eval"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import src.providers as providers  # noqa: E402
 from src.agent import MAX_SQL_ATTEMPTS, SYSTEM_PROMPT, JsonlLogger, SQLAgent  # noqa: E402
 from src.db import DataCatalog  # noqa: E402
 from src.providers import OllamaProvider, resolve_provider_name, to_ollama_tools  # noqa: E402
-
-# --------------------------------------------------------------------------- #
-# Fake Ollama client
-# --------------------------------------------------------------------------- #
-
-
-def call(name: str, args):
-    return Message.ToolCall(function=Message.ToolCall.Function(name=name, arguments=args))
-
-
-def reply(content: str = "", calls=None, done_reason="stop", prompt_tokens=120, output_tokens=30, thinking=None):
-    return ChatResponse(
-        model="fake-ollama-model",
-        message=Message(role="assistant", content=content, thinking=thinking, tool_calls=calls or None),
-        done=True,
-        done_reason=done_reason,
-        prompt_eval_count=prompt_tokens,
-        eval_count=output_tokens,
-    )
-
-
-class FakeOllamaClient:
-    def __init__(self, script=None, chat_exc=None, show_exc=None):
-        self.script = list(script or [])
-        self.calls: list[dict] = []
-        self.chat_exc = chat_exc
-        self.show_exc = show_exc
-        self.shown: list[str] = []
-
-    def chat(self, **kwargs):
-        self.calls.append(copy.deepcopy(kwargs))
-        if self.chat_exc is not None:
-            raise self.chat_exc
-        if not self.script:
-            raise AssertionError("fake Ollama client ran out of scripted responses")
-        return self.script.pop(0)
-
-    def show(self, model):
-        self.shown.append(model)
-        if self.show_exc is not None:
-            raise self.show_exc
-        return {"model": model}
-
-
-def tool_messages(request: dict) -> list[dict]:
-    """Trailing role=tool messages of a recorded chat request."""
-    out = []
-    for m in reversed(request["messages"]):
-        if m["role"] != "tool":
-            break
-        out.append(m)
-    return list(reversed(out))
-
+from ollama_fakes import FakeOllamaClient, call, reply, tool_messages  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Fixtures (synthetic data, no sample-dataset names)
@@ -101,12 +48,6 @@ def table(catalog):
     return catalog.table_names()[0]
 
 
-@pytest.fixture()
-def no_api_key(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-
-
 def make_agent(catalog, client, tmp_path, **kw):
     provider = OllamaProvider(client=client, model="qwen-test", host="http://fake:11434", num_ctx=8192)
     return SQLAgent(catalog, provider=provider, logger=JsonlLogger(tmp_path / "ollama.jsonl"), **kw)
@@ -117,7 +58,7 @@ def make_agent(catalog, client, tmp_path, **kw):
 # --------------------------------------------------------------------------- #
 
 
-def test_happy_path_without_anthropic_key(catalog, table, tmp_path, no_api_key):
+def test_happy_path(catalog, table, tmp_path):
     client = FakeOllamaClient([
         reply(calls=[call("list_tables", {})]),
         reply(calls=[call("get_table_schema", {"table_name": table})]),
@@ -296,7 +237,7 @@ def test_defaults(monkeypatch):
     for var in ("OLLAMA_MODEL", "OLLAMA_HOST", "OLLAMA_NUM_CTX", "OLLAMA_THINK"):
         monkeypatch.delenv(var, raising=False)
     p = OllamaProvider(client=FakeOllamaClient())
-    assert p.model == "qwen3.5:4b" and p.host == "http://localhost:11434" and p.think is None
+    assert p.model == "qwen3.5:9b" and p.host == "http://localhost:11434" and p.think is None
 
 
 def test_think_flag_passed_only_when_set(catalog, tmp_path, monkeypatch):
@@ -319,14 +260,33 @@ def test_check_ready():
     assert "ollama pull m" in missing.check_ready()
 
 
-def test_resolve_provider_name(monkeypatch):
+def test_resolve_provider_name_defaults_to_ollama(monkeypatch):
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
-    assert resolve_provider_name() == "anthropic"
+    assert resolve_provider_name() == "ollama"  # no LLM_PROVIDER needed
     monkeypatch.setenv("LLM_PROVIDER", "Ollama")
     assert resolve_provider_name() == "ollama"
-    assert resolve_provider_name("anthropic") == "anthropic"  # explicit flag wins
-    with pytest.raises(ValueError, match="Unknown LLM provider"):
-        resolve_provider_name("gpt")
+    monkeypatch.setenv("LLM_PROVIDER", "")
+    assert resolve_provider_name() == "ollama"
+
+
+@pytest.mark.parametrize("name", ["anthropic", "openai", "gpt"])
+def test_only_ollama_is_supported(monkeypatch, name):
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    with pytest.raises(ValueError, match="only supports 'ollama'"):
+        resolve_provider_name(name)
+    monkeypatch.setenv("LLM_PROVIDER", name)
+    with pytest.raises(ValueError, match="only supports 'ollama'"):
+        resolve_provider_name()
+
+
+def test_make_provider_builds_ollama_with_default_model(monkeypatch):
+    for var in ("LLM_PROVIDER", "OLLAMA_MODEL", "OLLAMA_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    p = providers.make_provider(client=FakeOllamaClient())
+    assert isinstance(p, OllamaProvider) and p.name == "ollama"
+    assert p.model == "qwen3.5:9b" and p.host == "http://localhost:11434"
+    assert providers.make_provider("ollama", client=FakeOllamaClient(), model="m").model == "m"
+    assert not hasattr(providers, "AnthropicProvider")
 
 
 def test_tool_conversion_preserves_schemas():
@@ -342,17 +302,14 @@ def test_tool_conversion_preserves_schemas():
 
 
 def _patch_provider(monkeypatch, client):
-    real = providers.make_provider
-
     def fake_make_provider(name=None, **kw):
-        if providers.resolve_provider_name(name) == "ollama":
-            return OllamaProvider(client=client, model=kw.get("model") or "qwen-test")
-        return real(name, **kw)
+        providers.resolve_provider_name(name)
+        return OllamaProvider(client=client, model=kw.get("model") or "qwen-test")
 
     monkeypatch.setattr(providers, "make_provider", fake_make_provider)
 
 
-def test_cli_ollama_question_without_api_key(catalog, table, tmp_path, monkeypatch, capsys, no_api_key):
+def test_cli_ollama_question(catalog, table, tmp_path, monkeypatch, capsys):
     import main as cli
     import src.agent as agent_mod
 
@@ -369,7 +326,7 @@ def test_cli_ollama_question_without_api_key(catalog, table, tmp_path, monkeypat
     assert "provider ollama" in out and "100 rows." in out and "status=success" in out
 
 
-def test_cli_ollama_reports_unready_server(catalog, monkeypatch, capsys, no_api_key):
+def test_cli_ollama_reports_unready_server(catalog, monkeypatch, capsys):
     import main as cli
 
     monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
@@ -378,7 +335,7 @@ def test_cli_ollama_reports_unready_server(catalog, monkeypatch, capsys, no_api_
     assert code == 3 and "ollama pull" in capsys.readouterr().err
 
 
-def test_cli_list_tables_needs_no_server_or_key(catalog, monkeypatch, capsys, no_api_key):
+def test_cli_list_tables_needs_no_server(catalog, monkeypatch, capsys):
     import main as cli
 
     monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
@@ -431,3 +388,31 @@ def test_still_empty_after_nudge_shows_labelled_result(catalog, table, tmp_path)
     assert "n\n100" in result.answer and "SQL:" in result.answer
     assert result.status == "success"  # the SQL did succeed
     assert "no answer text" in result.error
+
+
+def test_cli_defaults_to_ollama_without_provider_flag(catalog, table, tmp_path, monkeypatch, capsys):
+    import main as cli
+    import src.agent as agent_mod
+
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setattr(agent_mod, "LOG_DIR", tmp_path / "logs")
+    client = FakeOllamaClient([
+        reply(calls=[call("run_sql", {"sql": f'SELECT COUNT(*) AS n FROM "{table}"'})]),
+        reply("100 rows."),
+    ])
+    _patch_provider(monkeypatch, client)
+    assert cli.main(["--data", str(catalog.data_path), "-q", "count"]) == 0
+    assert "provider ollama" in capsys.readouterr().out
+
+
+def test_cli_rejects_other_providers(catalog, monkeypatch, capsys):
+    import main as cli
+
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["--provider", "anthropic"])
+    assert exc.value.code == 2
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    assert cli.main(["--data", str(catalog.data_path), "-q", "x"]) == 2
+    assert "only supports 'ollama'" in capsys.readouterr().err

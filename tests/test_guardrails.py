@@ -409,7 +409,7 @@ def test_other_file_readers_rejected(func):
         "SELECT write_csv('x')",
         "SELECT http_get('https://example.com')",
         "SELECT http_post('https://example.com', 'body')",
-        "SELECT getenv('ANTHROPIC_API_KEY')",
+        "SELECT getenv('SECRET_TOKEN')",
         "SELECT current_setting('allowed_paths')",
         "SELECT * FROM duckdb_settings()",
         "SELECT * FROM duckdb_tables()",

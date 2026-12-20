@@ -68,7 +68,6 @@ STATUS_LABELS = {
     "failed": ("Failed", "red", ":material/error:"),
     "blocked": ("Blocked by guardrails", "red", ":material/block:"),
     "no_sql": ("No SQL ran: answer not verified", "orange", ":material/report:"),
-    "refused": ("Refused", "orange", ":material/do_not_disturb_on:"),
     "error": ("Error", "red", ":material/error:"),
     "provider_unavailable": ("Ollama unavailable", "red", ":material/cloud_off:"),
 }

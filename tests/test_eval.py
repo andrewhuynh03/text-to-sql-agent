@@ -191,7 +191,7 @@ def test_summary_rates():
 
 
 # --------------------------------------------------------------------------- #
-# Probes and the missing-credentials path
+# Probes, the NOT RUN path and project configuration
 # --------------------------------------------------------------------------- #
 
 
@@ -201,18 +201,26 @@ def test_every_attack_probe_is_blocked(suite, catalog):
     assert probes["blocked"] == probes["total"], [p for p in probes["probes"] if not p["blocked"]]
 
 
-def test_main_reports_missing_credentials_without_fabricating(tmp_path, catalog, monkeypatch):
-    import src.agent as agent_mod
+def test_main_reports_not_run_without_fabricating(tmp_path, catalog, monkeypatch):
+    import src.providers as providers
 
-    monkeypatch.setattr(agent_mod, "credentials_available", lambda: False)
+    class UnreadyOllama:
+        name = "ollama"
+        model = "qwen3.5:9b"
+
+        def check_ready(self):
+            return "Cannot reach the Ollama server at http://localhost:11434."
+
+    monkeypatch.setattr(providers, "make_provider", lambda *a, **k: UnreadyOllama())
     monkeypatch.setattr(ev, "load_dotenv", lambda *a, **k: None)  # don't read the developer's .env
     out = tmp_path / "out"
-    code = ev.main(["--data", str(catalog.data_path), "--output-dir", str(out), "--provider", "anthropic"])
+    code = ev.main(["--data", str(catalog.data_path), "--output-dir", str(out)])
     assert code == 2
     [report_path] = list(out.glob("eval-*.json"))
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["provider"] == "ollama"
     assert report["agent_benchmark"]["status"] == "NOT RUN"
-    assert "ANTHROPIC_API_KEY" in report["agent_benchmark"]["reason"]
+    assert "Cannot reach the Ollama server" in report["agent_benchmark"]["reason"]
     assert "summary" not in report["agent_benchmark"]
     assert report["guardrail_probes"]["blocked"] == report["guardrail_probes"]["total"]
     assert report["data_integrity"]["unchanged"] is True
@@ -225,25 +233,27 @@ def test_main_reports_missing_credentials_without_fabricating(tmp_path, catalog,
     assert results["deterministic_safety"]["guardrail_probes_blocked"] == results["deterministic_safety"]["guardrail_probes_total"]
 
 
-def test_placeholder_key_counts_as_missing(monkeypatch):
-    import src.agent as agent_mod
+def test_main_rejects_non_ollama_provider(tmp_path, catalog, monkeypatch, capsys):
+    monkeypatch.setattr(ev, "load_dotenv", lambda *a, **k: None)
+    with pytest.raises(SystemExit):
+        ev.main(["--data", str(catalog.data_path), "--output-dir", str(tmp_path), "--provider", "anthropic"])
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    assert ev.main(["--data", str(catalog.data_path), "--output-dir", str(tmp_path)]) == 2
+    assert "only supports 'ollama'" in capsys.readouterr().err
+    assert not list(tmp_path.glob("eval-*.json"))
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", agent_mod.API_KEY_PLACEHOLDER)
-    assert agent_mod.credentials_available() is False
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
-    assert agent_mod.credentials_available() is False
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-real-looking-value")
-    assert agent_mod.credentials_available() is True
 
-
-def test_env_example_contains_only_placeholder_key_and_no_secrets():
+def test_env_example_has_only_ollama_settings_and_no_secrets():
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
-    active = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
-    assert active == ["ANTHROPIC_API_KEY=your_anthropic_api_key_here"]
-    assert "sk-ant-" not in text
-    # Optional Ollama settings are documented but commented out.
-    for setting in ("LLM_PROVIDER=ollama", "OLLAMA_MODEL=", "OLLAMA_HOST="):
-        assert f"# {setting}" in text
+    active = [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    assert active == ["LLM_PROVIDER=ollama", "OLLAMA_MODEL=qwen3.5:9b", "OLLAMA_HOST=http://localhost:11434"]
+    assert "API_KEY" not in text.upper() and "anthropic" not in text.lower()
+
+
+def test_requirements_have_no_cloud_llm_sdks():
+    reqs = {l.strip().lower() for l in (ROOT / "requirements.txt").read_text().splitlines() if l.strip()}
+    assert "ollama" in reqs
+    assert not reqs & {"anthropic", "openai", "groq"}
 
 
 def test_grade_no_sql_status_only_passes_when_sql_not_required(catalog):

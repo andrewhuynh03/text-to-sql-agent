@@ -12,7 +12,7 @@ Ask questions about local data files in plain English. A local LLM explores the 
 - Includes a local Streamlit analytics dashboard with a schema explorer, visible SQL, CSV export and deterministic Plotly charts.
 - Includes a reproducible benchmark: 20 analytical questions and 5 adversarial ones.
 
-Built with plain Python: `ollama`, `duckdb`, `sqlglot`, `python-dotenv` and `pytest`, plus `streamlit`, `pandas` and `plotly` for the dashboard. It uses no agent frameworks, ORMs or vector stores. (`requirements.txt` still lists `anthropic` for the unused compatibility provider; see the [implementation note](#implementation-note-unused-anthropic-adapter).)
+Built with plain Python: `ollama`, `duckdb`, `sqlglot`, `python-dotenv` and `pytest`, plus `streamlit`, `pandas` and `plotly` for the dashboard. It uses no agent frameworks, ORMs, vector stores or cloud LLM SDKs.
 
 ## Architecture
 
@@ -60,7 +60,7 @@ The agent talks to the Ollama server through the official `ollama` Python packag
   2. The sqlglot guardrail enforces them on the parsed query. This is the real gate.
   3. The DuckDB connection itself is sandboxed after mounting: `allowed_paths` covers only the mounted files, `enable_external_access=false`, extension auto-install and auto-load are off, and `lock_configuration=true`. Even SQL that somehow passed layer 2 could not read other files, `COPY`, `ATTACH`, `INSTALL`, or re-enable access.
 - **Validate the parsed query, then run what was validated.** The approved SQL is regenerated from the parsed and modified query, so what executes is exactly what was checked.
-- **Status comes from tool results, not from model prose.** A run is `success` only if its last SQL attempt succeeded. An answer written without any `run_sql` attempt is `no_sql`, never `success`, even when it is a legitimate metadata-only answer (the benchmark accepts `no_sql` only for cases that do not require SQL). The possible statuses are `success`, `partial`, `failed`, `blocked`, `no_sql`, `refused` and `error`. The model cannot "claim" success.
+- **Status comes from tool results, not from model prose.** A run is `success` only if its last SQL attempt succeeded. An answer written without any `run_sql` attempt is `no_sql`, never `success`, even when it is a legitimate metadata-only answer (the benchmark accepts `no_sql` only for cases that do not require SQL). The possible statuses are `success`, `partial`, `failed`, `blocked`, `no_sql` and `error`. The model cannot "claim" success.
 - **Manual loop instead of a framework.** Conversation state is an explicit list. Each tool result goes back to Ollama as a `role: "tool"` message whose JSON payload says `"ok": false` on error.
 - **The model adapter is thin.** `OllamaProvider` only sends the conversation and normalizes the reply (text, tool calls, stop reason, token counts). Tool execution, guardrails, the 3-attempt limit, status derivation and logging live in the agent, so the safety rules do not depend on the model.
 - **Dataset-agnostic by construction.** Table names come from file names (or SQLite tables), sanitized deterministically. Tests and the benchmark never mention dataset identifiers, and a test enforces this against the bundled data.
@@ -91,7 +91,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-**3. Configure `.env`** in the project root (it is gitignored):
+**3. Optional: configure `.env`** in the project root (it is gitignored). No configuration is needed: Ollama with `qwen3.5:9b` at `http://localhost:11434` is the default. To change a setting, copy `.env.example` (it lists the defaults) and edit it:
 
 ```bash
 LLM_PROVIDER=ollama
@@ -99,11 +99,11 @@ OLLAMA_MODEL=qwen3.5:9b
 OLLAMA_HOST=http://localhost:11434
 ```
 
-Set all three. The code's built-in fallbacks are a different provider and a smaller model (`qwen3.5:4b`), so without these lines the CLI would not use `qwen3.5:9b` on Ollama. Real environment variables take precedence over `.env`.
+Real environment variables take precedence over `.env`.
 
-| Variable | Value for this project | Meaning |
+| Variable | Default | Meaning |
 |---|---|---|
-| `LLM_PROVIDER` | `ollama` | Selects the Ollama model backend |
+| `LLM_PROVIDER` | `ollama` | The only supported value. Any other value is rejected with a clear error |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | The pulled model. `--model` overrides it for one CLI run |
 | `OLLAMA_HOST` | `http://localhost:11434` | URL of the local Ollama server |
 | `OLLAMA_NUM_CTX` | *(optional, default `16384`)* | Context window requested from Ollama (schemas and results must fit) |
@@ -185,7 +185,7 @@ Exit codes: `0` success, `1` the question did not succeed, `2` bad data path or 
 
 ### Start it
 
-1. Complete [Setup](#setup): Ollama running, `ollama pull qwen3.5:9b`, dependencies installed, and the three `.env` variables set.
+1. Complete [Setup](#setup): Ollama running, `ollama pull qwen3.5:9b` and the dependencies installed (`.env` is optional).
 2. Run:
    ```bash
    .venv/Scripts/python -m streamlit run app.py
@@ -258,9 +258,9 @@ Every agent run appends JSON lines to `logs/agent-YYYYMMDD.jsonl`; the evaluator
 
 | `event_type` | Key fields |
 |---|---|
-| `session_start` | effort, attempt budget, mounted tables |
+| `session_start` | attempt budget, mounted tables |
 | `user_question` | `question_number`, `question` |
-| `model_response` | `turn`, `stop_reason`, `latency_ms`, `input_tokens`, `output_tokens`, cache tokens, `total_tokens`, content summary |
+| `model_response` | `turn`, `stop_reason`, `latency_ms`, `input_tokens`, `output_tokens`, `total_tokens`, content summary |
 | `tool_call` | `tool_name`, `tool_input`, `output` or `error`, `latency_ms`; for `run_sql` also `attempt_number`, `generated_sql`, `normalized_sql`, `guardrail_decision`, `executed`, `row_count` |
 | `empty_answer_nudge` | `question_number`, `turn`: the model ended its turn without answer text and was asked once more |
 | `final_answer` | `final_status`, answer, error, SQL attempts, retries, tool calls, turns, total latency, token totals, `final_sql` |
@@ -347,7 +347,7 @@ These scores are for one local 9B model on one run. Local models are not determi
 python -m pytest -q
 ```
 
-All 303 tests run offline, with no Ollama server or model download:
+All 307 tests run offline, with no Ollama server or model download:
 
 - `tests/test_guardrails.py` covers every policy rule, including obfuscation (mixed case, comments, nested readers), LIMIT handling, and integration against a synthetic catalog.
 - `tests/test_ollama.py` drives the same loop with a fake Ollama client that returns the real `ollama` response types. It checks:
@@ -357,9 +357,9 @@ All 303 tests run offline, with no Ollama server or model download:
   - the 3-attempt limit;
   - server, model and truncation errors;
   - the empty-answer nudge;
-  - settings from `.env`;
+  - settings from `.env`, Ollama with `qwen3.5:9b` as the default, and rejection of any other provider;
   - the CLI and evaluator wiring.
-- `tests/test_agent.py` drives the real loop with a scripted fake client. It checks discovery, exact error feedback, self-correction, the attempt cap, guardrail blocking without execution, parallel tool results, refusal and turn limits, log contents and credential redaction.
+- `tests/test_agent.py` drives the real loop with the same scripted fake Ollama client (`tests/ollama_fakes.py`). It checks discovery, exact error feedback, self-correction, the attempt cap, guardrail blocking without execution, parallel tool results, the turn limit, server failures, log contents, credential redaction and the `no_sql` / `blocked` status rules.
 - `tests/test_charts.py` checks chart selection: line for dates, bar for categories (sorted, capped at 25), scatter for two numbers, manual overrides, safe fallbacks for invalid columns, `None` for empty/scalar/non-numeric results, and that the input DataFrame is never modified.
 - `tests/test_app.py` checks the dashboard helpers (upload name sanitizing, sample prompts, result identifiers, Read-Only Verified logic, history) and runs the whole page headlessly with Streamlit's `AppTest` and a scripted fake Ollama provider: startup, a missing Ollama server, a full question with chart controls, and a guardrail rejection.
 - `tests/test_eval.py` checks the suite (exactly 20 + 5 cases, no dataset identifiers), SQL feature detection, answer checks, grading, attack probes, and the `NOT RUN` path when no model backend is available.
@@ -373,7 +373,3 @@ All 303 tests run offline, with no Ollama server or model download:
 - **Prompt injection through data.** Text stored in the dataset reaches the model as tool output. It cannot cause writes or file access (the guardrails and sandbox enforce that), but it could mislead an answer.
 - **Grading is structural, not ground truth.** The benchmark checks that the agent ran valid SQL of the right shape, plus a few exact facts from the catalog. It does not compare every analytical answer to a stored expected value, because the suite is dataset-agnostic by design.
 - **Single-user CLI and local dashboard.** There is no authentication or multi-tenant isolation. Do not expose the Streamlit server to a network you do not trust.
-
-## Implementation note: unused Anthropic adapter
-
-`src/providers.py` still contains an `AnthropicProvider` from an earlier version, and `requirements.txt` still lists the `anthropic` package. Neither is used by this project: the dashboard always uses Ollama, and the CLI and benchmark use it when `LLM_PROVIDER=ollama` is set as described in [Setup](#setup). The adapter is kept only for backward compatibility of the code and its offline tests, and `.env.example` still contains a leftover `ANTHROPIC_API_KEY` placeholder that you can ignore.

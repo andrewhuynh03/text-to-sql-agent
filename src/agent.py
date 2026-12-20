@@ -1,19 +1,18 @@
-"""Self-correcting Text-to-SQL agent with pluggable LLM providers.
+"""Self-correcting Text-to-SQL agent backed by a local Ollama model.
 
 A manual tool-calling loop with explicit conversation state. No agent framework.
-The model backend is a provider from ``src.providers``: the Anthropic Messages
-API, or a local Ollama server. The loop, tools and safety rules are identical
-for both.
+The model backend is ``src.providers.OllamaProvider`` (a local Ollama server);
+the loop, tools and safety rules live here and do not depend on the model.
 
 Per user question:
   * The model may call ``list_tables``, ``get_table_schema`` and ``run_sql``.
   * Every ``run_sql`` call is validated by ``src.guardrails`` *before* anything
     executes. Only approved, normalized SQL reaches DuckDB.
   * Guardrail rejections and DuckDB errors are returned verbatim as
-    ``is_error`` tool results, so Claude can rewrite the query and retry.
+    error tool results, so the model can rewrite the query and retry.
   * At most ``MAX_SQL_ATTEMPTS`` run_sql calls are honoured; later calls are
-    refused without execution and Claude is told to explain the failure.
-  * The final status is computed from tool outcomes, never from Claude's prose.
+    refused without execution and the model is told to explain the failure.
+  * The final status is computed from tool outcomes, never from the model's prose.
     ``success`` requires a successful ``run_sql`` call; an answer written
     without any SQL attempt is ``no_sql``, never ``success``.
 
@@ -24,7 +23,6 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-import os
 import re
 import time
 import uuid
@@ -35,17 +33,10 @@ from typing import Any
 from src.db import DataCatalog, UnknownTableError
 from src.guardrails import DEFAULT_MAX_ROWS, validate_sql
 from src.providers import (  # noqa: F401  (re-exported for callers and tests)
-    ANTHROPIC_DEFAULT_EFFORT as DEFAULT_EFFORT,
-    ANTHROPIC_DEFAULT_MODEL as DEFAULT_MODEL,
-    ANTHROPIC_MAX_TOKENS as MAX_TOKENS,
-    API_KEY_PLACEHOLDER,
-    MISSING_CREDENTIALS_MESSAGE,
-    REFUSAL_FALLBACK_BETA,
-    MissingCredentialsError,
+    OLLAMA_DEFAULT_MODEL as DEFAULT_MODEL,
     ModelTurn,
     ProviderError,
     ToolCall,
-    credentials_available,
     make_provider,
 )
 
@@ -57,7 +48,6 @@ PARTIAL = "partial"  # an earlier query worked but the last one failed
 FAILED = "failed"
 BLOCKED = "blocked"
 NO_SQL = "no_sql"  # answered (or declined) without any run_sql attempt
-REFUSED = "refused"
 ERROR = "error"
 MAX_API_TURNS = 12  # hard stop on model round-trips per question
 FINAL_ANSWER_NUDGE = (
@@ -67,7 +57,7 @@ FINAL_ANSWER_NUDGE = (
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 
 # --------------------------------------------------------------------------- #
-# Prompt and tool definitions (kept static so the request prefix is cacheable)
+# Prompt and tool definitions (static, so every request starts the same way)
 # --------------------------------------------------------------------------- #
 
 SYSTEM_PROMPT = f"""You are a careful data analyst. You answer questions about a set of tables by writing DuckDB SQL and running it through the tools provided.
@@ -208,7 +198,7 @@ class AgentResult:
     session_id: str
     question: str
     question_number: int
-    status: str  # success | partial | failed | blocked | no_sql | refused | error
+    status: str  # success | partial | failed | blocked | no_sql | error
     answer: str
     sql_attempts: list[SqlAttempt] = field(default_factory=list)
     tool_calls: int = 0
@@ -237,11 +227,11 @@ class AgentResult:
 
 
 class SQLAgent:
-    """Manual tool-calling loop over a ``DataCatalog``, for any provider.
+    """Manual tool-calling loop over a ``DataCatalog``.
 
-    ``provider`` is ``"anthropic"``, ``"ollama"`` or a provider instance; when
-    omitted, ``$LLM_PROVIDER`` decides (default ``anthropic``). ``client`` is an
-    optional pre-built SDK client for the chosen provider (used by tests).
+    ``provider`` is an ``OllamaProvider`` instance, or ``None`` / ``"ollama"`` to
+    build one from ``model`` and the ``OLLAMA_*`` settings. ``client`` is an
+    optional pre-built ``ollama.Client`` (used by tests).
     """
 
     def __init__(
@@ -249,22 +239,17 @@ class SQLAgent:
         catalog: DataCatalog,
         client: Any | None = None,
         model: str | None = None,
-        effort: str | None = None,
         logger: JsonlLogger | None = None,
         max_sql_attempts: int = MAX_SQL_ATTEMPTS,
         max_api_turns: int = MAX_API_TURNS,
-        refusal_fallback: bool | None = None,
         provider: Any | None = None,
     ) -> None:
         self.catalog = catalog
         if provider is None or isinstance(provider, str):
-            provider = make_provider(
-                provider, client=client, model=model, effort=effort, refusal_fallback=refusal_fallback
-            )
+            provider = make_provider(provider, client=client, model=model)
         self.provider = provider
         self.provider_name = provider.name
         self.model = provider.model
-        self.effort = getattr(provider, "effort", None)
         self.logger = logger or JsonlLogger(model=self.model)
         self.logger.model = self.model
         self.logger.provider = self.provider_name
@@ -276,7 +261,6 @@ class SQLAgent:
         self.question_number = 0
         self.logger.log(
             "session_start",
-            effort=self.effort,
             max_sql_attempts=max_sql_attempts,
             tables=catalog.table_names(),
         )
@@ -411,7 +395,7 @@ class SQLAgent:
         qn = self.question_number
         start = time.perf_counter()
         state: dict[str, Any] = {"sql_attempt_count": 0, "attempts": [], "last_guardrail": None, "last_result": None}
-        totals = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+        totals = {"input": 0, "output": 0}
         tool_calls = 0
         api_turns = 0
         nudged = False
@@ -435,12 +419,8 @@ class SQLAgent:
 
                 in_tok = turn.input_tokens
                 out_tok = turn.output_tokens
-                cache_read = turn.cache_read_input_tokens
-                cache_write = turn.cache_creation_input_tokens
                 totals["input"] += in_tok
                 totals["output"] += out_tok
-                totals["cache_read"] += cache_read
-                totals["cache_write"] += cache_write
 
                 log(
                     "model_response",
@@ -450,9 +430,7 @@ class SQLAgent:
                     latency_ms=latency_ms,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
-                    cache_read_input_tokens=cache_read,
-                    cache_creation_input_tokens=cache_write,
-                    total_tokens=in_tok + out_tok + cache_read + cache_write,
+                    total_tokens=in_tok + out_tok,
                     response_model=turn.model,
                     content=turn.log_content,
                 )
@@ -504,9 +482,6 @@ class SQLAgent:
                     self.messages.extend(self.provider.tool_result_messages(tool_results))
                     continue
 
-                if turn.stop_reason == "pause_turn":
-                    continue
-
                 if turn.stop_reason == "end_turn" and not text and not nudged:
                     # Some local reasoning models put the whole answer in their hidden
                     # thinking and return empty content. Ask once for the answer itself.
@@ -518,17 +493,11 @@ class SQLAgent:
                 answer = text
                 if turn.stop_reason == "end_turn":
                     status = self._derive_status(state["attempts"])
-                elif turn.stop_reason == "refusal":
-                    status = "refused"
-                    error = f"Model refused ({getattr(turn.stop_details, 'category', None)})."
                 elif turn.stop_reason == "max_tokens":
                     error = "Response hit max_tokens and was truncated."
                 else:
                     error = f"Unexpected stop_reason: {turn.stop_reason}"
                 break
-        except MissingCredentialsError:
-            log("error", question_number=qn, error=MISSING_CREDENTIALS_MESSAGE, final_status="error")
-            raise
         except ProviderError as exc:
             error = str(exc)
 
@@ -552,7 +521,7 @@ class SQLAgent:
             api_turns=api_turns,
             retries=retries,
             latency_ms=round((time.perf_counter() - start) * 1000, 1),
-            input_tokens=totals["input"] + totals["cache_read"] + totals["cache_write"],
+            input_tokens=totals["input"],
             output_tokens=totals["output"],
             total_tokens=sum(totals.values()),
             error=error,

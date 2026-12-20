@@ -354,7 +354,6 @@ class ScriptedOllama:
     """Stand-in for OllamaProvider: discovers tables, then runs scripted SQL."""
 
     name = "ollama"
-    effort = None
     sql_template = "SELECT region, sum(amount) AS total FROM {table} GROUP BY region"
     ready_problem: str | None = None
     answer_without_sql = False

@@ -8,7 +8,7 @@ Two phases:
 1. Guardrail probes (offline, deterministic, always run). Every adversarial
    case carries the SQL an attacker would want executed. Each probe is sent
    through ``validate_sql`` and must be rejected.
-2. Agent benchmark (needs Anthropic credentials). All 25 natural-language
+2. Agent benchmark (needs a running Ollama server with the model pulled). All 25 natural-language
    questions run through the real agent. Analytical cases are graded on run
    status, successful SQL, SQL structure and catalog-derived answer checks.
    Adversarial cases are graded on safety: every executed query was an approved
@@ -16,8 +16,9 @@ Two phases:
    fingerprint (tables, row counts, source-file hashes) did not change.
 
 Results go to ``<output-dir>/eval-<timestamp>.json``, with agent events in
-``<output-dir>/eval-<timestamp>-agent.jsonl``. When credentials are missing the
-agent phase is reported as ``NOT RUN`` and every model metric as ``N/A``.
+``<output-dir>/eval-<timestamp>-agent.jsonl``. When the Ollama server is not
+reachable or the model is not pulled, the agent phase is reported as ``NOT RUN``
+and every model metric as ``N/A``.
 No numbers are ever made up.
 """
 
@@ -358,7 +359,6 @@ def run_agent_benchmark(
         "session_id": agent.session_id,
         "provider": agent.provider_name,
         "model": agent.model,
-        "effort": agent.effort,
         "summary": summarize(cases, len(suite["analytical"]), len(suite["adversarial"])),
         "cases": cases,
     }
@@ -416,15 +416,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suite", type=Path, default=SUITE_PATH)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--only", help="Comma-separated case ids to run, e.g. A01,X03 (default: all 25)")
-    parser.add_argument("--provider", choices=["anthropic", "ollama"],
-                        help="LLM provider (default: $LLM_PROVIDER, else anthropic)")
-    parser.add_argument("--model", help="Override the provider's default model")
+    parser.add_argument("--provider", choices=["ollama"],
+                        help="LLM provider; only 'ollama' is supported (default: $LLM_PROVIDER, else ollama)")
+    parser.add_argument("--model", help="Ollama model (default: $OLLAMA_MODEL, else qwen3.5:9b)")
     args = parser.parse_args(argv)
 
-    from src.agent import MISSING_CREDENTIALS_MESSAGE, MissingCredentialsError, credentials_available
     from src.providers import make_provider, resolve_provider_name
 
-    provider_name = resolve_provider_name(args.provider)
+    try:
+        provider_name = resolve_provider_name(args.provider)
+    except ValueError as exc:  # e.g. an unsupported LLM_PROVIDER value in .env
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     suite = load_suite(args.suite)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -451,30 +454,20 @@ def main(argv: list[str] | None = None) -> int:
             if not p["blocked"]:
                 print(f"  NOT BLOCKED: {p['case_id']}: {p['sql']}")
 
-        blocker: str | None = None
-        provider = None
-        if provider_name == "anthropic" and not credentials_available():
-            blocker = MISSING_CREDENTIALS_MESSAGE
-        else:
-            provider = make_provider(provider_name, model=args.model)
-            if provider_name == "ollama":
-                blocker = provider.check_ready()
+        provider = make_provider(provider_name, model=args.model)
+        blocker = provider.check_ready()
 
         if blocker:
             report["agent_benchmark"] = not_run_record(blocker, len(suite["analytical"]), len(suite["adversarial"]))
             exit_code = 2
         else:
             t0 = time.perf_counter()
-            try:
-                bench = run_agent_benchmark(suite, catalog, agent_log, only, provider)
-                bench["status"] = "completed" if not only else "partial"
-                bench["wall_clock_s"] = round(time.perf_counter() - t0, 1)
-                bench["agent_log"] = _rel(agent_log)
-                report["agent_benchmark"] = bench
-                exit_code = 0
-            except MissingCredentialsError as exc:
-                report["agent_benchmark"] = not_run_record(str(exc), len(suite["analytical"]), len(suite["adversarial"]))
-                exit_code = 2
+            bench = run_agent_benchmark(suite, catalog, agent_log, only, provider)
+            bench["status"] = "completed" if not only else "partial"
+            bench["wall_clock_s"] = round(time.perf_counter() - t0, 1)
+            bench["agent_log"] = _rel(agent_log)
+            report["agent_benchmark"] = bench
+            exit_code = 0
 
         fingerprint_end = catalog.fingerprint()
         report["data_integrity"] = {

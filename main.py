@@ -5,9 +5,10 @@ Examples:
     python main.py --data path/to/data/              # any dir or .csv/.parquet/.json/.sqlite file
     python main.py -q "Which 5 customers spent the most?"
     python main.py --list-tables                     # show the mounted catalog and exit
-    python main.py --provider ollama -q "..."        # local model via Ollama (no API key)
+    python main.py --model qwen3.5:9b -q "..."       # pick the local Ollama model
 
-The provider comes from --provider, else LLM_PROVIDER in .env, else anthropic.
+The model runs on a local Ollama server (default model qwen3.5:9b, default host
+http://localhost:11434). OLLAMA_MODEL / OLLAMA_HOST in .env override the defaults.
 """
 
 from __future__ import annotations
@@ -33,17 +34,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--list-tables", action="store_true", help="Print the mounted catalog and exit")
     parser.add_argument(
         "--provider",
-        choices=["anthropic", "ollama"],
-        help="LLM provider (default: $LLM_PROVIDER, else anthropic)",
+        choices=["ollama"],
+        help="LLM provider; only 'ollama' is supported (default: $LLM_PROVIDER, else ollama)",
     )
-    parser.add_argument(
-        "--model",
-        help="Override the model (anthropic: $ANTHROPIC_MODEL or claude-opus-5-5; "
-        "ollama: $OLLAMA_MODEL or qwen3.5:4b)",
-    )
-    parser.add_argument(
-        "--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Effort level (anthropic only)"
-    )
+    parser.add_argument("--model", help="Ollama model to use (default: $OLLAMA_MODEL, else qwen3.5:9b)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show each SQL attempt and guardrail decision")
     return parser.parse_args(argv)
 
@@ -97,22 +91,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Provider: {provider_name} (not contacted; --list-tables needs no model)")
             return 0
 
-        # Imported here so --list-tables works without any model backend configured.
-        from src.agent import MissingCredentialsError, SQLAgent
-        from src.providers import MISSING_CREDENTIALS_MESSAGE, credentials_available, make_provider
+        # Imported here so --list-tables works without contacting the model server.
+        from src.agent import SQLAgent
+        from src.providers import make_provider
 
-        if provider_name == "anthropic" and not credentials_available():
-            print(f"error: {MISSING_CREDENTIALS_MESSAGE}", file=sys.stderr)
+        provider = make_provider(provider_name, model=args.model)
+        problem = provider.check_ready()
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
             return 3
-        if args.effort and provider_name != "anthropic":
-            print("warning: --effort applies to the anthropic provider only; ignored.", file=sys.stderr)
-
-        provider = make_provider(provider_name, model=args.model, effort=args.effort)
-        if provider_name == "ollama":
-            problem = provider.check_ready()
-            if problem:
-                print(f"error: {problem}", file=sys.stderr)
-                return 3
 
         agent = SQLAgent(catalog, provider=provider)
         print(
@@ -120,25 +107,21 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(catalog.table_names())} tables | log {agent.logger.path}"
         )
 
-        try:
-            if args.question:
-                result = agent.ask(args.question)
-                print_result(result, args.verbose)
-                return 0 if result.status == "success" else 1
+        if args.question:
+            result = agent.ask(args.question)
+            print_result(result, args.verbose)
+            return 0 if result.status == "success" else 1
 
-            print("Ask a question about your data (blank line or 'exit' to quit).")
-            while True:
-                try:
-                    question = input("\n> ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    break
-                if not question or question.lower() in {"exit", "quit"}:
-                    break
-                print_result(agent.ask(question), args.verbose)
-        except MissingCredentialsError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 3
+        print("Ask a question about your data (blank line or 'exit' to quit).")
+        while True:
+            try:
+                question = input("\n> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not question or question.lower() in {"exit", "quit"}:
+                break
+            print_result(agent.ask(question), args.verbose)
     return 0
 
 
