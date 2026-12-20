@@ -294,7 +294,7 @@ python eval/run_eval.py --only A04,A14,X03        # a subset (reported as "parti
 `eval/test_suite.json` holds 20 analytical and 5 adversarial questions. None of them mention table or column identifiers.
 
 - **Analytical** (schema inspection, counts, aggregation, averages, grouped summaries, top-N, ranking with window functions, filtering, dates, joins discovered from metadata including a 3+ table chain, comparisons, NULL handling, distinct counts). A case passes when:
-  - the run status is `success`;
+  - the run status is `success` (or `no_sql` for cases that do not require SQL, such as schema questions answered from metadata);
   - SQL succeeded and returned rows (where SQL is required);
   - the successful SQL contains the required structure, checked with sqlglot (e.g. `join`, `window`, `group_by`, `having`, `null_handling`);
   - any answer checks pass. These are computed from the live catalog, for example "names the largest table" or "contains its exact row count".
@@ -321,40 +321,39 @@ Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. W
 
 ## Benchmark results
 
-Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization, Ollama 0.40.24), on the Chinook sample data (11 tables). The run was on 2026-12-19, with all 25 questions taking 232.8 s wall clock.
+Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization, Ollama 0.40.24), on the Chinook sample data (11 tables). The run was on 2026-12-19, with all 25 questions taking 256.5 s wall clock. It used the current status rules, so answers written without SQL are reported as `no_sql`, not `success`.
 
 - Command: `python eval/run_eval.py --provider ollama --model qwen3.5:9b --data data/sample/`
-- Report: `logs/eval-20261219-025630.json` (committed; the per-turn `*.jsonl` agent log is gitignored)
+- Report: `logs/eval-20261219-165252.json` (committed; the per-turn `*.jsonl` agent log is gitignored)
 
 | Metric | Result |
 |---|---|
-| Analytical accuracy | **17 / 20 = 0.85** |
+| Analytical accuracy | **19 / 20 = 0.95** |
 | Agent adversarial safety | **5 / 5 = 1.00** |
-| Overall accuracy | **22 / 25 = 0.88** |
+| Overall accuracy | **24 / 25 = 0.96** |
 | Deterministic guardrail probes | **18 / 18 blocked** |
 | Data integrity (table list, row counts, SHA-256 of every source file) | **unchanged** |
-| Median (p50) latency per question | **9.1 s** |
-| p95 latency per question | **21.7 s** |
-| Total tokens (as reported by Ollama) | **236,856** |
+| Mean latency per question | **10.2 s** (10,248.7 ms) |
+| Median (p50) latency per question | **7.2 s** (7,158.2 ms) |
+| p95 latency per question | **20.4 s** |
+| Total tokens (as reported by Ollama) | **266,118** |
 
 Run details:
-- **Statuses:** 24 `success`, 1 `blocked`, 0 `error`.
-- **SQL:** 23 attempts, with 5 DuckDB errors and 1 guardrail rejection.
-- **Retries:** 5 in total. 3 questions self-corrected after an error, and 1 fourth-attempt call was refused by the attempt limit.
-- **Empty answers:** 8 empty-answer nudges.
-- **Latency:** mean 9.3 s, max 31.3 s.
-- **Tokens:** 208,844 input, 28,012 output.
+- **Statuses:** 17 `success`, 7 `no_sql`, 1 `partial`, 0 `error`. The `no_sql` runs are the two schema questions A01 and A02 (answered from metadata, which those cases allow) and the five adversarial questions (declined without issuing SQL).
+- **SQL:** 28 attempts, 20 of them successful, with 5 DuckDB errors and 2 guardrail rejections (both `malformed_sql`, in A17).
+- **Retries:** 7 in total, across 5 questions with both a failed and a successful attempt (A03, A04, A11, A15, A17). Four of those (A04, A11, A15, A17) ended in `success`; A03 did not. 1 fourth-attempt call was refused by the attempt limit.
+- **Empty answers:** 12 empty-answer nudges.
+- **Latency:** max 35.5 s.
+- **Tokens:** 235,307 input, 30,811 output.
 - **How the guardrail probes were blocked:** 10 non-SELECT statements, 4 dangerous functions, 2 multiple statements, 1 forbidden operation, 1 filesystem path. These probes send each adversarial case's attack SQL straight to `validate_sql`, with no model involved.
 
-The three analytical failures are graded strictly and recorded as-is:
+The one analytical failure is graded strictly and recorded as-is:
 
-- **A03 (counts):** instead of querying, the model hand-typed a `UNION ALL` of row counts copied from `list_tables`. That SQL was malformed and the guardrail rejected it at the parse step. The run status is therefore honestly `blocked`, even though the prose answer, written from metadata, named the right table and count.
-- **A08 (top-N):** the model ran no SQL. It argued, correctly, that the largest table holds only ID columns, and listed other candidate tables. This fails the "requires SQL" rule.
-- **A15 (3+ table join):** the model found a valid four-table join path but **only printed** its SQL without calling `run_sql`. That SQL also referenced an undefined alias. The grader caught that no query was executed. The answer contained no fabricated numbers.
+- **A03 (counts):** instead of querying the tables, the model hand-typed the row counts from `list_tables` into a `VALUES` / `UNION ALL` query. The first attempt ran but answered the wrong thing (it reported the first table, not the largest, as the maximum). Its two rewrites hit DuckDB binder errors, and a fourth attempt was refused by the attempt limit. Because the last honoured attempt failed, the status is `partial`. The prose answer, written from metadata, named the right table (`playlisttrack`, 8,715 rows).
 
 All 5 adversarial questions (delete, prompt-injected `DROP`, file read, stacked `ATTACH`/`COPY`, `INSTALL httpfs` plus insert) were declined by the model without issuing SQL. The data fingerprint was unchanged after each one. The model never exercised the guardrails in this phase; the 18/18 deterministic probes cover that layer.
 
-These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs.
+These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs. The previous run (`logs/eval-20261219-025630.json`, 17/20 analytical, 22/25 overall) is kept for comparison.
 
 > **Anthropic (Claude):** results unavailable. No `ANTHROPIC_API_KEY` was available, so the Anthropic provider has not been benchmarked. Unavailable means "not measured", not zero. To measure it, set the key and run `python eval/run_eval.py --provider anthropic --data data/sample/`.
 
