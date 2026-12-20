@@ -75,7 +75,9 @@ def test_load_settings_reads_env_file(tmp_path, monkeypatch):
     env.write_text("LLM_PROVIDER=ollama\nOLLAMA_MODEL=m:1b\nOLLAMA_HOST=http://localhost:1234\n")
     settings = app.load_settings(env)
     assert settings == {
-        "configured_provider": "ollama", "model": "m:1b", "host": "http://localhost:1234", "data_path": ""
+        "configured_provider": "ollama", "invalid_provider": "", "default_provider": "ollama",
+        "groq_key_present": False, "groq_model": "llama-3.3-70b-versatile",
+        "model": "m:1b", "host": "http://localhost:1234", "data_path": "",
     }
 
 
@@ -396,12 +398,39 @@ class ScriptedOllama:
         )
 
 
+FAKE_GROQ_KEY = "gsk_FAKEappTESTkey0123456789abcdef"  # not a real key
+
+
+class ScriptedGroq(ScriptedOllama):
+    """Stand-in for GroqProvider (same script, OpenAI-style tool messages)."""
+
+    name = "groq"
+    rate_limited = False
+    created_with_secrets: list = []
+
+    def __init__(self, model=None, secrets=None, **_kw):
+        super().__init__(model=model or "llama-3.3-70b-versatile")
+        ScriptedGroq.created_with_secrets.append(secrets)
+
+    def tool_result_messages(self, results):
+        return [{"role": "tool", "tool_call_id": c.id, "content": payload} for c, payload, _ in results]
+
+    def create(self, messages, system, tools):
+        if self.rate_limited:
+            raise providers.ProviderError(
+                "Groq rate limit reached (HTTP 429). Wait a moment and try again, or check your "
+                "plan's quota in the Groq console.", kind="rate_limit",
+            )
+        return super().create(messages, system, tools)
+
+
 @pytest.fixture
 def headless(monkeypatch, tmp_path, data_dir):
     """AppTest factory: fake provider, synthetic data, logs in tmp."""
     from streamlit.testing.v1 import AppTest
 
     monkeypatch.setattr(providers, "OllamaProvider", ScriptedOllama)
+    monkeypatch.setattr(providers, "GroqProvider", ScriptedGroq)
     monkeypatch.setattr(agent_mod, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setenv("T2SQL_DATA_PATH", str(data_dir))
     monkeypatch.setenv("OLLAMA_MODEL", "fake-model")
@@ -523,3 +552,126 @@ def test_app_guardrail_rejection_never_shows_success(headless, monkeypatch):
     assert any("Blocked by guardrails" in m for m in statuses)
     assert not any("Success" in m for m in statuses)
     assert not any("Read-Only Verified" in s.value for s in at.success)
+
+
+# ------------------------------------------------- Groq Cloud and provider routing
+
+
+def test_safe_secrets_never_raises_and_hides_values():
+    class Broken:
+        def __getitem__(self, key):
+            raise FileNotFoundError("No secrets found at /private/path/secrets.toml")
+
+    assert app.SafeSecrets(Broken()).get("GROQ_API_KEY") is None
+    good = app.SafeSecrets({"GROQ_API_KEY": FAKE_GROQ_KEY, "nested": {"a": 1}})
+    assert good.get("GROQ_API_KEY") == FAKE_GROQ_KEY
+    assert good.get("nested") is None and good.get("missing", "d") == "d"
+    assert FAKE_GROQ_KEY not in repr(good)
+    assert app.SafeSecrets().get("GROQ_API_KEY") is None  # real st.secrets, no secrets.toml
+
+
+def test_load_settings_detects_key_from_secrets_without_exposing_it(tmp_path):
+    settings = app.load_settings(tmp_path / "none.env", secrets=app.SafeSecrets({"GROQ_API_KEY": FAKE_GROQ_KEY}))
+    assert settings["default_provider"] == "groq" and settings["groq_key_present"] is True
+    assert FAKE_GROQ_KEY not in json.dumps(settings)
+
+
+def test_load_settings_flags_unknown_provider(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    settings = app.load_settings(tmp_path / "none.env")
+    assert settings["default_provider"] == "ollama" and settings["invalid_provider"] == "openai"
+
+
+def test_provider_state():
+    assert app.provider_state("groq", None) == "groq_ready"
+    assert app.provider_state("groq", app.GROQ_KEY_MISSING_MESSAGE) == "groq_key_missing"
+    assert app.provider_state("groq", "Groq rejected the API key") == "groq_error"
+    assert app.provider_state("ollama", None) == "local_ready"
+    assert app.provider_state("ollama", "Cannot reach") == "local_unavailable"
+
+
+def test_rate_limited_result_gets_its_own_status():
+    res = _result([], status="error")
+    res.error, res.error_kind = "Groq rate limit reached (HTTP 429).", "rate_limit"
+    item = app.build_history_item(res, query_index=1, provider_label="Groq", model="m", df=None)
+    assert item["status"] == "rate_limited" and item["read_only_verified"] is False
+
+
+def _session_text(at) -> str:
+    text = repr(at.session_state)
+    assert "history" in text  # the repr really lists the stored values
+    return text + repr(at.session_state["history"])
+
+
+def test_app_starts_without_secrets_in_local_mode(headless):
+    at = headless().run()
+    assert not at.exception
+    assert at.radio(key="provider_choice").value == "ollama"
+    assert any("Local mode · Ready" in s.value for s in at.sidebar.success)
+    assert {m.label: m.value for m in at.metric}["Active Provider"] == "Ollama"
+    assert "Text-to-SQL Analytics Agent" in [t.value for t in at.title]
+
+
+def test_app_groq_selected_without_key_shows_setup_message(headless):
+    at = headless().run()
+    at.radio(key="provider_choice").set_value("groq").run()
+    assert not at.exception
+    assert any("Groq key missing" in w.value for w in at.sidebar.warning)
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    item = at.session_state["history"][-1]
+    assert item["status"] == "missing_key" and item["sql"] is None
+    assert not any("Success" in m for m in _status_markdown(at))
+    at.radio(key="provider_choice").set_value("ollama").run()  # local mode still works
+    at.button(key="sample_0").click().run()
+    assert at.session_state["history"][-1]["status"] == "success"
+
+
+def test_app_defaults_to_groq_when_key_in_environment(headless, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ_KEY)
+    at = headless().run()
+    assert not at.exception
+    assert at.radio(key="provider_choice").value == "groq"
+    assert any("Cloud / Groq mode · Ready" in s.value for s in at.sidebar.success)
+    assert {m.label: m.value for m in at.metric}["Active Provider"] == "Groq"
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    item = at.session_state["history"][-1]
+    assert item["status"] == "success" and item["provider"] == "Groq"
+    assert item["model"] == "llama-3.3-70b-versatile" and item["read_only_verified"]
+    assert any("Read-Only Verified" in s.value for s in at.success)
+    page = " ".join(e.value for e in [*at.markdown, *at.caption, *at.success, *at.code] if isinstance(e.value, str))
+    assert FAKE_GROQ_KEY not in page and FAKE_GROQ_KEY not in _session_text(at)
+
+
+def test_app_reads_key_from_streamlit_secrets(headless):
+    ScriptedGroq.created_with_secrets.clear()
+    at = headless()
+    at.secrets["GROQ_API_KEY"] = FAKE_GROQ_KEY
+    at.run()
+    assert not at.exception
+    assert at.radio(key="provider_choice").value == "groq"
+    assert any("Cloud / Groq mode · Ready" in s.value for s in at.sidebar.success)
+    assert type(ScriptedGroq.created_with_secrets[-1]).__name__ == "SafeSecrets"
+    assert FAKE_GROQ_KEY not in _session_text(at)
+
+
+def test_app_explicit_local_choice_overrides_key(headless, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ_KEY)
+    at = headless().run()
+    at.radio(key="provider_choice").set_value("ollama").run()
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    assert at.session_state["history"][-1]["provider"] == "Ollama"
+
+
+def test_app_rate_limit_is_friendly(headless, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", FAKE_GROQ_KEY)
+    monkeypatch.setattr(ScriptedGroq, "rate_limited", True)
+    at = headless().run()
+    at.button(key="sample_0").click().run()
+    assert not at.exception
+    assert at.session_state["history"][-1]["status"] == "rate_limited"
+    assert any("Rate limited" in m for m in _status_markdown(at))
+    assert any("Wait a minute" in w.value for w in at.warning)
+    assert not any("Success" in m for m in _status_markdown(at))

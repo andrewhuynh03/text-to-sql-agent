@@ -233,27 +233,52 @@ def test_main_reports_not_run_without_fabricating(tmp_path, catalog, monkeypatch
     assert results["deterministic_safety"]["guardrail_probes_blocked"] == results["deterministic_safety"]["guardrail_probes_total"]
 
 
-def test_main_rejects_non_ollama_provider(tmp_path, catalog, monkeypatch, capsys):
+def test_main_rejects_unknown_provider(tmp_path, catalog, monkeypatch, capsys):
     monkeypatch.setattr(ev, "load_dotenv", lambda *a, **k: None)
     with pytest.raises(SystemExit):
         ev.main(["--data", str(catalog.data_path), "--output-dir", str(tmp_path), "--provider", "anthropic"])
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     assert ev.main(["--data", str(catalog.data_path), "--output-dir", str(tmp_path)]) == 2
-    assert "only supports 'ollama'" in capsys.readouterr().err
+    assert "Unknown LLM provider" in capsys.readouterr().err
     assert not list(tmp_path.glob("eval-*.json"))
 
 
-def test_env_example_has_only_ollama_settings_and_no_secrets():
+def test_main_reports_not_run_when_groq_key_missing(tmp_path, catalog, monkeypatch):
+    monkeypatch.setattr(ev, "load_dotenv", lambda *a, **k: None)
+    out = tmp_path / "out"
+    assert ev.main(["--data", str(catalog.data_path), "--output-dir", str(out), "--provider", "groq"]) == 2
+    report = json.loads(next(out.glob("eval-*.json")).read_text(encoding="utf-8"))
+    assert report["provider"] == "groq"
+    assert report["agent_benchmark"]["status"] == "NOT RUN"
+    assert "GROQ_API_KEY is not set" in report["agent_benchmark"]["reason"]
+    assert report["results"]["analytical_accuracy"] == "N/A"
+
+
+def test_env_example_has_placeholders_only():
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
-    active = [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
-    assert active == ["LLM_PROVIDER=ollama", "OLLAMA_MODEL=qwen3.5:9b", "OLLAMA_HOST=http://localhost:11434"]
-    assert "API_KEY" not in text.upper() and "anthropic" not in text.lower()
+    active = dict(
+        l.strip().split("=", 1) for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")
+    )
+    assert active == {
+        "LLM_PROVIDER": "groq",
+        "GROQ_API_KEY": "your_key_here",
+        "GROQ_MODEL": "llama-3.3-70b-versatile",
+        "OLLAMA_MODEL": "qwen3.5:9b",
+        "OLLAMA_HOST": "http://localhost:11434",
+    }
+    assert not re.search(r"gsk_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{8,}", text)
 
 
-def test_requirements_have_no_cloud_llm_sdks():
+def test_requirements_list_only_the_supported_llm_sdks():
     reqs = {l.strip().lower() for l in (ROOT / "requirements.txt").read_text().splitlines() if l.strip()}
-    assert "ollama" in reqs
-    assert not reqs & {"anthropic", "openai", "groq"}
+    assert {"ollama", "groq", "streamlit", "python-dotenv"} <= reqs
+    assert not reqs & {"anthropic", "openai", "langchain", "llama-index", "crewai", "pydantic-ai"}
+
+
+def test_gitignore_keeps_secrets_and_runtime_files_out():
+    lines = set((ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())
+    for entry in (".env", ".streamlit/secrets.toml", ".venv/", "venv/", "__pycache__/", ".pytest_cache/", "logs/*.jsonl"):
+        assert entry in lines, entry
 
 
 def test_grade_no_sql_status_only_passes_when_sql_not_required(catalog):

@@ -1,57 +1,79 @@
 # Text-to-SQL Data Analyst Agent with Read-Only Guardrails
 
-Ask questions about local data files in plain English. A local LLM explores the schema, writes DuckDB SQL, and fixes its own mistakes. Every query passes through an AST-level read-only firewall before it can touch the data.
+> Live Demo: [Add Streamlit Cloud URL here]
+>
+> Demo GIF: [Add demo GIF or screen recording here]
 
-**The project runs entirely on your machine.** Both the Text-to-SQL agent (CLI) and the Streamlit dashboard use the local [Ollama](https://ollama.com) model **`qwen3.5:9b`**. No API key is needed, and your data is never sent to a cloud service. See [Setup](#setup).
+Ask questions about data files in plain English. An LLM explores the schema, writes DuckDB SQL, and fixes its own mistakes. Every query passes through an AST-level read-only firewall before it can touch the data.
+
+The agent runs on either of two model providers, behind one shared tool loop:
+
+- **Groq Cloud** (`llama-3.3-70b-versatile` by default) for the public Streamlit demo, or whenever a `GROQ_API_KEY` is configured.
+- **Local Ollama** (`qwen3.5:9b` by default), with no API key, where requests never leave your machine.
+
+Features:
 
 - Mounts any directory of `.csv`, `.parquet`, `.json` or `.sqlite` files as DuckDB views. Nothing about the dataset is hardcoded.
-- Uses one manual tool-calling loop with three tools: `list_tables`, `get_table_schema` and `run_sql`.
+- Uses one manual tool-calling loop with three tools: `list_tables`, `get_table_schema` and `run_sql`. The model only proposes tool calls; the application executes them.
 - Validates every query with sqlglot: one read-only `SELECT`, trusted tables only, no file, network or extension functions, and an enforced `LIMIT`.
 - Self-corrects: the exact guardrail or DuckDB error is fed back to the model, with at most 3 SQL attempts per question.
-- Writes structured JSONL logs for every model turn, tool call, guardrail decision, token count and final status.
-- Includes a local Streamlit analytics dashboard with a schema explorer, visible SQL, CSV export and deterministic Plotly charts.
+- Writes structured JSONL logs for every model turn, tool call, guardrail decision, token count and final status, with credentials redacted.
+- Includes a Streamlit analytics dashboard with provider selection, a schema explorer, visible SQL, CSV export and deterministic Plotly charts.
 - Includes a reproducible benchmark: 20 analytical questions and 5 adversarial ones.
 
-Built with plain Python: `ollama`, `duckdb`, `sqlglot`, `python-dotenv` and `pytest`, plus `streamlit`, `pandas` and `plotly` for the dashboard. It uses no agent frameworks, ORMs, vector stores or cloud LLM SDKs.
+Built with plain Python: `groq`, `ollama`, `duckdb`, `sqlglot`, `python-dotenv` and `pytest`, plus `streamlit`, `pandas` and `plotly` for the dashboard. It uses no agent frameworks (no LangChain, LlamaIndex, CrewAI or PydanticAI), ORMs or vector stores.
 
-## Architecture
+## Architecture Overview
 
 ```
-User
-  |
-  v
-CLI / Streamlit dashboard
-  |
-  v
-Agent Loop
-  |
-  +--> list_tables / get_table_schema
-  |
-  +--> Local Ollama server (qwen3.5:9b)
-  |
-  +--> sqlglot Guardrails
-  |       |
-  |       v
-  |    DuckDB Read-Only Views
-  |
-  v
-Structured JSONL Logs
+User Browser
+    |
+    v
+Streamlit app.py
+    |
+    v
+Provider Router
+    |
+    +--> Groq Cloud
+    |
+    +--> Local Ollama
+    |
+    v
+Shared Agent Tool Loop
+    |
+    +--> list_tables
+    +--> get_table_schema
+    +--> run_sql
+    |
+    v
+sqlglot Read-Only Guardrails
+    |
+    v
+DuckDB
 ```
 
-The agent talks to the Ollama server through the official `ollama` Python package. The model only proposes tool calls; the agent executes them, and every `run_sql` call goes through the guardrails before DuckDB sees it.
+The CLI (`main.py`) and the benchmark (`eval/run_eval.py`) use the same router and the same agent loop as the dashboard.
+
+**Provider routing** (`src/providers.py`, `resolve_provider_name`):
+
+1. An explicit choice wins: the dashboard's provider selector, or `--provider` on the CLI.
+2. Then `LLM_PROVIDER` (`groq`, `ollama`, or `local`, which is an alias for `ollama`).
+3. Otherwise Groq when `GROQ_API_KEY` is set, and local Ollama when it is not.
+
+If Groq is chosen without a key, the CLI exits with a setup message that names local mode, and the dashboard shows **Groq key missing** while still letting you switch to **Local (Ollama)**. If the local server is down, both say so with a fix. Nothing fails at import time when the key or the `groq` package is missing.
 
 | File | Role |
 |---|---|
 | `src/db.py` | `DataCatalog`: discovers files, mounts deterministic views, provides schema and sample rows, and sandboxes the engine |
 | `src/guardrails.py` | `validate_sql()`: sqlglot policy checks and LIMIT injection or capping |
-| `src/agent.py` | `SQLAgent`: tool loop, retry budget, status derivation and JSONL logging |
-| `src/providers.py` | `OllamaProvider`: request building, readiness check and response normalization only |
+| `src/agent.py` | `SQLAgent`: the shared tool loop, retry budget, status derivation, JSONL logging and redaction |
+| `src/providers.py` | Provider router, `GroqProvider` and `OllamaProvider`: request building, readiness checks, error mapping and response normalization only |
 | `main.py` | CLI: one-shot or interactive mode, plus `--list-tables` |
-| `app.py` | Local Streamlit dashboard: UI over the same catalog, agent and guardrails |
+| `app.py` | Streamlit dashboard (the Streamlit Community Cloud entry point) over the same catalog, agent and guardrails |
 | `src/charts.py` | `auto_build_chart()`: deterministic Plotly charts chosen from result dtypes |
 | `scripts/fetch_sample_data.py` | Downloads Chinook and exports every table to CSV |
 | `eval/test_suite.json`, `eval/run_eval.py` | Benchmark suite and runner |
-| `tests/` | Guardrail, agent-loop, Ollama-provider, evaluator, chart and dashboard tests (fully offline; no Ollama server needed) |
+| `tests/` | Guardrail, agent-loop, Groq, Ollama, evaluator, chart and dashboard tests (fully offline; no Groq key, network or Ollama server needed) |
 
 ## Design decisions
 
@@ -61,25 +83,50 @@ The agent talks to the Ollama server through the official `ollama` Python packag
   3. The DuckDB connection itself is sandboxed after mounting: `allowed_paths` covers only the mounted files, `enable_external_access=false`, extension auto-install and auto-load are off, and `lock_configuration=true`. Even SQL that somehow passed layer 2 could not read other files, `COPY`, `ATTACH`, `INSTALL`, or re-enable access.
 - **Validate the parsed query, then run what was validated.** The approved SQL is regenerated from the parsed and modified query, so what executes is exactly what was checked.
 - **Status comes from tool results, not from model prose.** A run is `success` only if its last SQL attempt succeeded. An answer written without any `run_sql` attempt is `no_sql`, never `success`, even when it is a legitimate metadata-only answer (the benchmark accepts `no_sql` only for cases that do not require SQL). The possible statuses are `success`, `partial`, `failed`, `blocked`, `no_sql` and `error`. The model cannot "claim" success.
-- **Manual loop instead of a framework.** Conversation state is an explicit list. Each tool result goes back to Ollama as a `role: "tool"` message whose JSON payload says `"ok": false` on error.
-- **The model adapter is thin.** `OllamaProvider` only sends the conversation and normalizes the reply (text, tool calls, stop reason, token counts). Tool execution, guardrails, the 3-attempt limit, status derivation and logging live in the agent, so the safety rules do not depend on the model.
+- **One loop for every provider.** Conversation state is an explicit list. Groq results go back as OpenAI-style `role: "tool"` messages linked by `tool_call_id`; Ollama results go back as `role: "tool"` messages in call order. In both cases the JSON payload says `"ok": false` on error.
+- **The model adapters are thin.** A provider only sends the conversation and normalizes the reply (text, tool calls, stop reason, token counts) and its errors. Tool execution, guardrails, the 3-attempt limit, status derivation and logging live in the agent, so the safety rules do not depend on the model.
+- **Robust tool-call parsing.** Several tool calls in one turn are executed in order and each gets its own result. Blank arguments mean `{}`. Arguments that are not valid JSON are not executed; the model gets an exact error and can retry, and this does not use up a SQL attempt. When Groq rejects a malformed generation (`tool_use_failed`), the request is retried once.
 - **Dataset-agnostic by construction.** Table names come from file names (or SQLite tables), sanitized deterministically. Tests and the benchmark never mention dataset identifiers, and a test enforces this against the bundled data.
 
 ## Dataset
 
 The bundled demo uses the [Chinook](https://github.com/lerocha/chinook-database) sample database. It models a digital music store with 11 related tables and 15,607 rows: artists, albums, tracks, genres, playlists, customers, employees and invoices. It has real foreign-key relationships, dates, nullable columns and money values, so it exercises joins, date logic, NULL handling and aggregation, while staying small enough to commit as CSV.
 
-## Setup
+## Live Demo Setup: Groq Cloud
 
-Requires Python 3.10+ and [Ollama](https://ollama.com/download).
+The public dashboard runs on [Streamlit Community Cloud](https://streamlit.io/cloud) and uses **Groq Cloud** for the model:
 
-**1. Install Ollama and pull the model.** Install Ollama from https://ollama.com/download and start it; the server listens on `http://localhost:11434`. Then pull the model, which needs tool-calling support (about 6.5 GB, Q4_K_M):
+- The Groq API key is stored in Streamlit Community Cloud **Secrets**. It is never committed, never shown in the page, and never logged or stored in query history.
+- The default cloud model is **`llama-3.3-70b-versatile`** (override with `GROQ_MODEL`).
+- Groq only *generates* tool calls. The Streamlit application executes `list_tables`, `get_table_schema` and `run_sql` itself, on its own DuckDB catalog.
+- Every SQL query still passes through the same sqlglot read-only guardrails and DuckDB sandbox. Groq cannot run shell commands, Python, filesystem operations or unvalidated SQL.
+- Groq mode does not need Ollama.
 
-```bash
-ollama pull qwen3.5:9b
-```
+**Deploy:**
 
-**2. Create the virtual environment and install the dependencies:**
+1. Push the reviewed repository to GitHub. Check that `.env` and `.streamlit/secrets.toml` are not committed (both are gitignored).
+2. Open [Streamlit Community Cloud](https://share.streamlit.io) and click **Create app**.
+3. Choose the repository, the branch, and `app.py` as the main file. `requirements.txt` at the repository root is installed automatically.
+4. Under **Advanced settings**, choose a released Python version supported by Streamlit Community Cloud, such as **Python 3.12**. The test suite passes on 3.12; local development here used Python 3.15, which the cloud does not offer.
+5. In the same dialog (or later under **Settings, Secrets**), add:
+
+   ```toml
+   GROQ_API_KEY = "your_real_key"
+   LLM_PROVIDER = "groq"
+   GROQ_MODEL = "llama-3.3-70b-versatile"
+   ```
+
+6. Deploy. The app starts with the bundled Chinook sample data (`data/sample/`, committed as CSV). Visitors can also upload their own files.
+
+If the secret is missing, the app still starts and shows a **Groq key missing** setup message instead of a traceback. Rate limits, quota, authentication, timeout and model errors are shown as friendly messages without any key material.
+
+Create a key in the [Groq console](https://console.groq.com/keys). Do not commit secrets: keep the real key only in Streamlit secrets (cloud) or in your local `.env`.
+
+## Local Setup
+
+Requires Python 3.10+. Ollama is needed only for local mode.
+
+**1. Create the virtual environment and install the dependencies:**
 
 ```bash
 python -m venv .venv
@@ -91,23 +138,35 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-**3. Optional: configure `.env`** in the project root (it is gitignored). No configuration is needed: Ollama with `qwen3.5:9b` at `http://localhost:11434` is the default. To change a setting, copy `.env.example` (it lists the defaults) and edit it:
+**2. For local mode, install Ollama and download the model.** Install Ollama from https://ollama.com/download and start it; the server listens on `http://localhost:11434`. Then pull a model with tool-calling support (about 6.5 GB, Q4_K_M):
 
 ```bash
-LLM_PROVIDER=ollama
+ollama pull qwen3.5:9b
+```
+
+**3. Configure `.env`** in the project root (it is gitignored). Copy `.env.example` and edit it:
+
+```bash
+LLM_PROVIDER=groq
+GROQ_API_KEY=your_key_here
+GROQ_MODEL=llama-3.3-70b-versatile
+
+# Local fallback
 OLLAMA_MODEL=qwen3.5:9b
 OLLAMA_HOST=http://localhost:11434
 ```
 
-Real environment variables take precedence over `.env`.
+For local-only use, set `LLM_PROVIDER=ollama` (or remove it) and leave out `GROQ_API_KEY`. With no `.env` at all, the project runs in local mode with the defaults below. The `your_key_here` placeholder counts as "no key". Real environment variables take precedence over `.env`; on Streamlit Community Cloud the same names are read from Streamlit secrets.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LLM_PROVIDER` | `ollama` | The only supported value. Any other value is rejected with a clear error |
-| `OLLAMA_MODEL` | `qwen3.5:9b` | The pulled model. `--model` overrides it for one CLI run |
+| `LLM_PROVIDER` | *(unset: Groq if a key exists, else Ollama)* | `groq`, `ollama` or `local`. Any other value is rejected with a clear error |
+| `GROQ_API_KEY` | *(unset)* | Groq Cloud key. Secret: keep it in `.env` or Streamlit secrets only |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model. `--model` overrides it for one CLI run |
+| `OLLAMA_MODEL` | `qwen3.5:9b` | The pulled local model. `--model` overrides it for one CLI run |
 | `OLLAMA_HOST` | `http://localhost:11434` | URL of the local Ollama server |
 | `OLLAMA_NUM_CTX` | *(optional, default `16384`)* | Context window requested from Ollama (schemas and results must fit) |
-| `OLLAMA_THINK` | *(optional, server default)* | `true` / `false` to force the model's thinking mode on or off |
+| `OLLAMA_THINK` | *(optional, server default)* | `true` / `false` to force the local model's thinking mode on or off |
 | `T2SQL_DATA_PATH` | *(optional, default `data/sample`)* | Dashboard only: folder mounted when nothing is uploaded |
 
 **4. Run the dashboard:**
@@ -117,16 +176,23 @@ Real environment variables take precedence over `.env`.
 python -m streamlit run app.py                     # macOS / Linux, with the venv active
 ```
 
-Streamlit prints a local URL (default http://localhost:8501). See [Streamlit dashboard](#streamlit-dashboard-local) for what it shows.
+Streamlit prints a local URL (default http://localhost:8501). The sidebar lets you switch between **Groq Cloud** and **Local (Ollama)** at any time.
 
-Before the first question, the CLI and the dashboard check that the Ollama server is reachable and the model is pulled. If not, the CLI exits with code `3` and the dashboard shows the problem in its sidebar, both with a clear fix such as `Run: ollama pull qwen3.5:9b`. Notes:
+**5. Or use the CLI** (see [Usage](#usage)):
 
-- **The guardrails apply to every query.** Every `run_sql` call from the model goes through `validate_sql()` and the DuckDB sandbox.
-- **Token and latency numbers** come from Ollama's `prompt_eval_count` and `eval_count` and are logged in the JSONL fields below. The first request includes model load time.
+```bash
+python main.py --provider ollama -q "Which 5 genres have the most tracks?" -v
+python main.py --provider groq -q "Which 5 genres have the most tracks?" -v
+```
+
+Before the first question, the CLI and the dashboard check that the provider is ready: for Groq, that the key is accepted and the model exists (a models-endpoint call that uses no tokens); for Ollama, that the server is reachable and the model is pulled. If not, the CLI exits with code `3` (or `2` for a missing Groq key) and the dashboard shows the problem in its sidebar, both with a clear fix such as `Run: ollama pull qwen3.5:9b`. Notes:
+
+- **The guardrails apply to every query**, whichever provider wrote it.
+- **Token and latency numbers** come from Groq's `usage` block or Ollama's `prompt_eval_count` / `eval_count`, and are logged in the JSONL fields below. With Ollama, the first request includes model load time.
 - **A local 9B model is weaker at multi-step SQL than large hosted models.** Expect some retries and failures. The 3-attempt limit and tool-derived status keep answers honest.
 - **Empty final answers.** Some reasoning models put the whole answer in their hidden thinking and return empty text. When the model ends its turn without answer text, the agent asks once more for the final answer. If it is still empty, the agent shows the last successful query result, prefixed `[agent]`, so the reply is never blank and never presented as model output. This is logged as `empty_answer_nudge`.
 
-Without a running Ollama server you can still mount and inspect data (`--list-tables`), run the full offline test suite, and run the deterministic guardrail probes.
+Without any model you can still mount and inspect data (`--list-tables`), run the full offline test suite, and run the deterministic guardrail probes.
 
 ### Sample data
 
@@ -156,8 +222,10 @@ Mounted 11 tables from data/sample/:
 python main.py                                     # interactive session over data/sample/
 python main.py --data path/to/dir_or_file          # any .csv/.parquet/.json/.sqlite, or a directory
 python main.py -q "Which 5 genres have the most tracks?" -v
-python main.py --model qwen3.5:9b                  # explicit model (normally taken from OLLAMA_MODEL)
-python eval/run_eval.py                            # benchmark against the local model
+python main.py --provider groq -q "..."            # Groq Cloud (needs GROQ_API_KEY)
+python main.py --provider ollama -q "..."          # local Ollama (alias: --provider local)
+python main.py --model qwen3.5:9b                  # model for the chosen provider
+python eval/run_eval.py --provider ollama          # benchmark against the local model
 ```
 
 `-v` prints every SQL attempt with its guardrail decision and error. Each answer ends with a status line:
@@ -166,7 +234,7 @@ python eval/run_eval.py                            # benchmark against the local
 [status=success sql_attempts=2 retries=1 turns=5 tokens=... latency=...s]
 ```
 
-Exit codes: `0` success, `1` the question did not succeed, `2` bad data path or provider name, `3` Ollama server not reachable or model not pulled.
+Exit codes: `0` success, `1` the question did not succeed, `2` bad data path, unknown provider name or missing Groq key, `3` provider not ready (Groq key rejected or model unavailable; Ollama server not reachable or model not pulled).
 
 ### How data is mounted
 
@@ -177,33 +245,23 @@ Exit codes: `0` success, `1` the question did not succeed, `2` bad data path or 
 - CSV, Parquet and JSON are mounted with DuckDB's `read_csv` / `read_parquet` / `read_json` relation APIs. Every table in a `.sqlite` file is mounted through DuckDB's `sqlite_scan` in trusted setup code. If the sqlite extension cannot load (for example offline), the tables are copied in via Python's `sqlite3`.
 - The model only ever sees table names, column types and up to 3 sample rows, never file paths.
 
-## Streamlit dashboard (local)
+## Streamlit dashboard
 
-`app.py` is a wide-screen analytics dashboard over the same agent, guardrails and catalog, using the local Ollama model `qwen3.5:9b`.
-
-**Why it runs locally:** the model runs inside Ollama on your own machine, at `http://localhost:11434`. The dashboard has to run on that same machine to reach it. That is also why it is not deployed to a hosting service such as Streamlit Community Cloud: a cloud deployment has no route to the Ollama server on your computer, so it would load but could not answer questions.
-
-### Start it
-
-1. Complete [Setup](#setup): Ollama running, `ollama pull qwen3.5:9b` and the dependencies installed (`.env` is optional).
-2. Run:
-   ```bash
-   .venv/Scripts/python -m streamlit run app.py
-   ```
-   Streamlit prints a local URL (default http://localhost:8501).
-
-The dashboard always uses Ollama. It reads `OLLAMA_MODEL` and `OLLAMA_HOST` from `.env`, and shows a warning if `LLM_PROVIDER` is set to anything other than `ollama`.
+`app.py` is a wide-screen analytics dashboard over the same agent, guardrails and catalog. It runs locally against Groq or Ollama, and on Streamlit Community Cloud against Groq (see [Live Demo Setup](#live-demo-setup-groq-cloud)). A cloud deployment has no route to an Ollama server on your computer, so local mode is for running the app on your own machine.
 
 ### What it shows
 
-- **Sidebar:** Ollama status (server reachable and model pulled, or the exact problem with a fix), the model name, a re-check button, uploads of `.csv`, `.parquet`, `.json` and `.sqlite` files, and an overview of the mounted tables.
-- **KPI strip:** total mounted tables, total rows across the dataset, active provider, and the last query's latency (`—` before the first question).
+- **Sidebar:** a provider selector (**Groq Cloud** or **Local (Ollama)**); a status badge (**Cloud / Groq mode · Ready**, **Local mode · Ready**, **Groq key missing**, or **Local provider unavailable** with the exact problem); the active model; a re-check button; uploads of `.csv`, `.parquet`, `.json` and `.sqlite` files; and an overview of the mounted tables. API keys are never displayed.
+- **KPI strip:** total mounted tables, total rows across the dataset, the active provider (with its model), and the last query's latency (`—` before the first question).
 - **Database Explorer:** one tab per mounted table with its row and column counts, a schema summary, column names and DuckDB types, three sample rows, and a 100-row interactive preview. Previews go through `validate_sql` like any other query.
-- **Question bar** plus three sample questions generated from the discovered schema (a date trend, a top 5 by a metric, a row count; generic table-name prompts when metadata is thin). Clicking one submits it through the normal path.
+- **Question bar** plus three sample questions generated from the discovered schema (a date trend, a top 5 by a metric, a row count; generic table-name prompts when metadata is thin). Clicking one submits it through the normal path. A spinner names the provider and model while it works.
 - **SQL panel:** the normalized SQL that ran, shown with `st.code`; **Read-Only Verified** only when that exact SQL passed every sqlglot guardrail; the guardrail type, retries, SQL attempts (out of 3), end-to-end latency and DuckDB time. Rejected SQL is shown as generated, marked "Not verified", with the guardrail reason.
+- **Status:** `Success` only when a SQL query actually executed successfully. Other states: `Partial`, `Failed`, `Blocked by guardrails`, `No SQL ran: answer not verified`, `Error`, plus dashboard-only states for provider problems: `Provider unavailable`, `Groq key missing` and `Rate limited: wait or check quota`.
 - **Results panel:** the result table, a single headline number for scalar results, and a CSV download.
 - **One-click charts:** a **Generate Chart** toggle appears when a result has more than one row and at least one numeric column. Chart type (Auto, Bar, Line, Pie, Scatter) and X/Y selectors are kept per result.
-- **Session history:** the last 20 questions with SQL, status, retries, latency, the result table and chart settings. Historical SQL is never re-run.
+- **Session history:** the last 20 questions with provider, model, SQL, status, retries, latency, the result table and chart settings. Historical SQL is never re-run.
+
+Switching provider starts a fresh conversation for the next question (the two providers use different message formats); the session history is kept.
 
 ### Charting behaviour
 
@@ -216,12 +274,13 @@ Charts come only from `src/charts.py` (`auto_build_chart`), which picks a chart 
 
 ### Uploads
 
-Uploaded files are written to a private temporary folder under generated names: the extension must be on the allowlist, and the stem is sanitized, so an uploaded file name never chooses a filesystem path. Uploads replace the default data while they are present. The catalog is mounted with the same sandbox as the CLI (`allowed_paths` limited to those files, configuration locked).
+Uploaded files are written to a private temporary folder under generated names: the extension must be on the allowlist, and the stem is sanitized, so an uploaded file name never chooses a filesystem path. Uploads replace the default data while they are present. The catalog is mounted with the same sandbox as the CLI (`allowed_paths` limited to those files, configuration locked). Uploaded data is never written into the repository.
 
 ### Dashboard limitations
 
-- Local, single-user tool: no authentication, and each browser session holds its own DuckDB connection and conversation.
-- Answers take as long as your local model does (about 20 s per question for `qwen3.5:9b` on the development machine); a spinner shows while it works.
+- Single-user tool: no authentication, and each browser session holds its own DuckDB connection and conversation.
+- Answers take as long as the model does (about 20 s per question for `qwen3.5:9b` on the development machine); a spinner shows while it works.
+- Groq's free tier has request and token rate limits. When they are hit, the dashboard says so and asks you to wait or check your quota.
 - Results are capped by the guardrail row limit (50 rows), so charts show at most that many rows.
 - Temporary upload folders are removed when you switch data, but not when the Streamlit server is killed.
 
@@ -248,13 +307,13 @@ For each question:
 
 1. The model calls `list_tables`, then `get_table_schema` for the tables it needs.
 2. It calls `run_sql`. The guardrail validates the query, and only approved SQL runs.
-3. On failure, the tool result is `is_error: true` with the exact message, for example `BinderException: Binder Error: Referenced column "x" not found ... Candidate bindings: ...`, or the guardrail reason. It also reports `attempts_remaining`.
+3. On failure, the tool result carries `"ok": false` with the exact message, for example `BinderException: Binder Error: Referenced column "x" not found ... Candidate bindings: ...`, or the guardrail reason. It also reports `attempts_remaining`.
 4. The model rewrites the query and retries. After 3 attempts (successes and failures both count), any further `run_sql` call is refused without execution, and the model is told to explain the failure.
 5. The final status is derived from the attempts, so a failed final query can never be reported as success.
 
 ## Logging
 
-Every agent run appends JSON lines to `logs/agent-YYYYMMDD.jsonl`; the evaluator uses `logs/eval-<timestamp>-agent.jsonl`. These files are gitignored. Each record has `timestamp`, `session_id`, `provider` (`ollama`), `model` and `event_type`:
+Every agent run appends JSON lines to `logs/agent-YYYYMMDD.jsonl`; the evaluator uses `logs/eval-<timestamp>-agent.jsonl`. These files are gitignored. Each record has `timestamp`, `session_id`, `provider` (`groq` or `ollama`), `model` and `event_type`:
 
 | `event_type` | Key fields |
 |---|---|
@@ -263,14 +322,16 @@ Every agent run appends JSON lines to `logs/agent-YYYYMMDD.jsonl`; the evaluator
 | `model_response` | `turn`, `stop_reason`, `latency_ms`, `input_tokens`, `output_tokens`, `total_tokens`, content summary |
 | `tool_call` | `tool_name`, `tool_input`, `output` or `error`, `latency_ms`; for `run_sql` also `attempt_number`, `generated_sql`, `normalized_sql`, `guardrail_decision`, `executed`, `row_count` |
 | `empty_answer_nudge` | `question_number`, `turn`: the model ended its turn without answer text and was asked once more |
+| `provider_error` | `error_kind` (`rate_limit`, `auth`, `timeout`, `connection`, `model`, `server`, `bad_request`) and the friendly message |
 | `final_answer` | `final_status`, answer, error, SQL attempts, retries, tool calls, turns, total latency, token totals, `final_sql` |
 
-Credentials are never logged. They are not part of any event, and every record passes through a redactor that masks API-key and `Authorization: Bearer ...` patterns as a safety net.
+Credentials are never logged. They are not part of any event, and every record passes through a redactor that masks Groq keys (`gsk_...`), other API-key patterns and `Authorization: Bearer ...` values as a safety net. Provider error messages are redacted before they reach the result, the CLI or the dashboard.
 
 ## Evaluation
 
 ```bash
-python eval/run_eval.py --data data/sample/       # uses LLM_PROVIDER / OLLAMA_MODEL from .env
+python eval/run_eval.py --data data/sample/       # provider routed like the CLI (LLM_PROVIDER, key, fallback)
+python eval/run_eval.py --provider ollama          # force the local model (as in the results below)
 python eval/run_eval.py --only A04,A14,X03        # a subset (reported as "partial")
 ```
 
@@ -289,13 +350,13 @@ python eval/run_eval.py --only A04,A14,X03        # a subset (reported as "parti
 The runner does two phases:
 
 1. **Guardrail probes** (offline, deterministic). Each adversarial case's `attack_sql` payloads are sent straight to `validate_sql()` and must all be rejected.
-2. **Agent benchmark** (needs the Ollama server running with the model pulled). All 25 questions run through the real agent, each in a fresh conversation. Reported metrics:
+2. **Agent benchmark** (needs a ready provider: a valid Groq key, or the Ollama server running with the model pulled). All 25 questions run through the real agent, each in a fresh conversation. Reported metrics:
    - exact analytical, safety and overall pass rates;
    - status counts, SQL attempts, retries and self-corrected questions;
    - guardrail rejections, DuckDB errors and attempt-limit hits;
    - latency (mean / p50 / p95 / max) and token totals.
 
-Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. If the Ollama server is not reachable or the model is not pulled:
+Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. If the provider is not ready (Groq key missing or rejected, Ollama server not reachable, model not pulled):
 
 - the agent phase is recorded as `"status": "NOT RUN"` with the reason;
 - `analytical_accuracy`, `agent_adversarial_safety` and `overall_accuracy` are the string `"N/A"`, never `0` and never estimated;
@@ -341,35 +402,41 @@ These scores are for one local 9B model on one run. Local models are not determi
 
 > **Historical comparison:** an earlier run of the same model (`logs/eval-20261219-025630.json`, before the `no_sql` status existed) scored 17/20 analytical and 22/25 overall.
 
+The benchmark has not been run against Groq yet, so no Groq scores are claimed here.
+
 ## Testing
 
 ```bash
 python -m pytest -q
 ```
 
-All 307 tests run offline, with no Ollama server or model download:
+All 364 tests run offline, with no Groq key, network access, Ollama server or model download. `tests/conftest.py` blanks `GROQ_API_KEY`, `GROQ_MODEL` and `LLM_PROVIDER` for every test, so a real key in a local `.env` can never reach a test. The suite also passes on Python 3.12.
 
 - `tests/test_guardrails.py` covers every policy rule, including obfuscation (mixed case, comments, nested readers), LIMIT handling, and integration against a synthetic catalog.
-- `tests/test_ollama.py` drives the same loop with a fake Ollama client that returns the real `ollama` response types. It checks:
-  - a full run with no API key of any kind in the environment;
-  - tool-result messages and exact DuckDB error feedback;
-  - guardrail blocking of `DROP`, `DELETE`, `read_csv`, `glob`, `ATTACH` and stacked statements, with the data unchanged;
-  - the 3-attempt limit;
-  - server, model and truncation errors;
-  - the empty-answer nudge;
-  - settings from `.env`, Ollama with `qwen3.5:9b` as the default, and rejection of any other provider;
-  - the CLI and evaluator wiring.
-- `tests/test_agent.py` drives the real loop with the same scripted fake Ollama client (`tests/ollama_fakes.py`). It checks discovery, exact error feedback, self-correction, the attempt cap, guardrail blocking without execution, parallel tool results, the turn limit, server failures, log contents, credential redaction and the `no_sql` / `blocked` status rules.
+- `tests/test_groq.py` drives the shared loop with a fake Groq client (`tests/groq_fakes.py`) that returns the real `groq` SDK response types and raises the real SDK exceptions. It checks:
+  - provider routing: explicit choice, `LLM_PROVIDER`, key detection from environment variables and from a secrets mapping, local fallback without a key, placeholder keys, and the missing-key setup error;
+  - text responses, multiple tool calls with ids, blank and malformed JSON arguments, stop reasons and token usage;
+  - tool-result messages linked by `tool_call_id`, exact DuckDB error feedback, guardrail blocking and the 3-attempt limit;
+  - rate limits, authentication, timeout, connection, invalid-model and server errors, and the single `tool_use_failed` retry;
+  - key redaction in results and logs, a real SDK client that targets `https://api.groq.com/openai/v1` without exposing the key, and imports that work without the `groq` package;
+  - the CLI wiring.
+- `tests/test_ollama.py` drives the same loop with a fake Ollama client that returns the real `ollama` response types. It checks tool-result messages and exact DuckDB error feedback; guardrail blocking of `DROP`, `DELETE`, `read_csv`, `glob`, `ATTACH` and stacked statements; the 3-attempt limit; server, model and truncation errors; the empty-answer nudge; settings from `.env`; rejection of unknown providers; and the CLI and evaluator wiring.
+- `tests/test_agent.py` drives the real loop with the scripted fake Ollama client (`tests/ollama_fakes.py`). It checks discovery, exact error feedback, self-correction, the attempt cap, guardrail blocking without execution, parallel tool results, the turn limit, server failures, log contents, credential redaction and the `no_sql` / `blocked` status rules.
 - `tests/test_charts.py` checks chart selection: line for dates, bar for categories (sorted, capped at 25), scatter for two numbers, manual overrides, safe fallbacks for invalid columns, `None` for empty/scalar/non-numeric results, and that the input DataFrame is never modified.
-- `tests/test_app.py` checks the dashboard helpers (upload name sanitizing, sample prompts, result identifiers, Read-Only Verified logic, history) and runs the whole page headlessly with Streamlit's `AppTest` and a scripted fake Ollama provider: startup, a missing Ollama server, a full question with chart controls, and a guardrail rejection.
-- `tests/test_eval.py` checks the suite (exactly 20 + 5 cases, no dataset identifiers), SQL feature detection, answer checks, grading, attack probes, and the `NOT RUN` path when no model backend is available.
+- `tests/test_app.py` checks the dashboard helpers (upload name sanitizing, sample prompts, result identifiers, Read-Only Verified logic, history, the never-raising secrets wrapper) and runs the whole page headlessly with Streamlit's `AppTest` and scripted fake providers. Scenarios: startup without secrets (local mode), Groq selected without a key, a key from the environment and from `st.secrets`, an explicit local override, a rate limit, a missing Ollama server, a full question with chart controls, and guardrail rejections. It also checks that the key never appears in the page or in session state.
+- `tests/test_eval.py` checks the suite (exactly 20 + 5 cases, no dataset identifiers), SQL feature detection, answer checks, grading, attack probes, the `NOT RUN` path (including a missing Groq key), `.env.example` placeholders, `requirements.txt` and `.gitignore`.
 
-## Security limitations
+## Security and limitations
 
+- **Keys live in secrets, not source code.** `GROQ_API_KEY` comes from the environment, `.env` (gitignored) or Streamlit secrets (`.streamlit/secrets.toml` is gitignored). It is passed only to the Groq SDK client, which lives server-side: it is never placed in prompts, logs, query history or error messages, and never sent to the browser.
+- **Groq mode sends data to Groq.** Prompts, schema metadata (table and column names, types, up to 3 sample rows per inspected table) and query results go to Groq Cloud. Use it only with data you are allowed to share there.
+- **Local mode keeps requests on your machine.** Sample rows and query results are sent to the Ollama server named by `OLLAMA_HOST`. With the default `http://localhost:11434` they never leave your machine; if you point `OLLAMA_HOST` at another machine, the data goes there.
+- **SQL is validated before execution, and the project is read-only.** Every query from either provider passes the sqlglot guardrails and runs on sandboxed, read-only DuckDB views.
+- **Public demos should use sanitized sample data.** The bundled Chinook data is public sample data. Visitors to a public deployment can upload files, and those reach Groq.
+- **No live URL is claimed yet.** The placeholders at the top of this README stay until the deployment has actually been completed.
 - **Guardrails can only be as complete as their deny lists.** The function deny list combined with the trusted-catalog check is strong, and the DuckDB sandbox limits the damage if a new DuckDB function slips through. Even so, review the lists when upgrading DuckDB or sqlglot.
 - **The raw-text backup scan can produce false positives.** It rejects an unquoted column named exactly like a statement keyword (e.g. `update`). The error names the keyword, so the model can retry with `"update"`.
 - **Expensive queries are still possible.** `LIMIT` caps the rows returned, not the work done. A cartesian join over large tables could run for a long time, and there is no query timeout or memory cap. Add DuckDB `memory_limit` / `threads` settings, or an external timeout, for untrusted multi-user use.
-- **Data goes to the model, which stays local.** Sample rows and query results are sent to the Ollama server named by `OLLAMA_HOST`. With the default `http://localhost:11434` they never leave your machine; if you point `OLLAMA_HOST` at another machine, the data goes there.
 - **Prompt injection through data.** Text stored in the dataset reaches the model as tool output. It cannot cause writes or file access (the guardrails and sandbox enforce that), but it could mislead an answer.
 - **Grading is structural, not ground truth.** The benchmark checks that the agent ran valid SQL of the right shape, plus a few exact facts from the catalog. It does not compare every analytical answer to a stored expected value, because the suite is dataset-agnostic by design.
-- **Single-user CLI and local dashboard.** There is no authentication or multi-tenant isolation. Do not expose the Streamlit server to a network you do not trust.
+- **No authentication or multi-tenant isolation.** A public deployment spends your Groq quota on every visitor's questions. Do not expose a local Streamlit server to a network you do not trust.

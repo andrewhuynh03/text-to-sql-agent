@@ -1,4 +1,4 @@
-"""Text-to-SQL Analytics Dashboard - local Streamlit UI over Ollama + DuckDB.
+"""Text-to-SQL Analytics Agent - Streamlit UI over Groq Cloud or local Ollama + DuckDB.
 
 Run locally:
     streamlit run app.py
@@ -9,13 +9,17 @@ This module is UI only. Everything that matters for safety stays where it was:
 * ``src.agent.SQLAgent`` runs the tool loop (3 SQL attempts, exact error
   feedback, JSONL logging) and validates every query with
   ``src.guardrails.validate_sql`` before DuckDB sees it;
-* ``src.providers.OllamaProvider`` talks to the local Ollama server;
+* ``src.providers`` routes to ``GroqProvider`` (Groq Cloud) or
+  ``OllamaProvider`` (local Ollama). Either model only proposes tool calls;
+  the app executes them;
 * ``src.charts.auto_build_chart`` builds charts deterministically from the
   result's dtypes. No model-written Python or plotting code is ever run.
 
-The dashboard always uses Ollama. ``OLLAMA_MODEL`` and ``OLLAMA_HOST`` are read
-from the project's ``.env``. Streamlit Community Cloud cannot reach a local
-Ollama server, so this app is meant to run on your own machine.
+Provider choice: the sidebar selection wins, then ``LLM_PROVIDER``, then Groq
+when ``GROQ_API_KEY`` is configured, otherwise local Ollama. Settings come from
+environment variables / ``.env`` locally, or from Streamlit secrets on
+Streamlit Community Cloud (read through ``SafeSecrets``). The Groq key is only
+handed to the SDK client: it is never shown, logged, or kept in history.
 
 The helper functions above ``main()`` are pure and unit-tested without a
 browser or a live model (``tests/test_app.py``).
@@ -49,13 +53,22 @@ from src.db import (
     quote_identifier,
     sanitize_identifier,
 )
-from src.providers import OLLAMA_DEFAULT_HOST, OLLAMA_DEFAULT_MODEL
+from src.providers import (
+    GROQ_DEFAULT_MODEL,
+    GROQ_KEY_MISSING_MESSAGE,
+    OLLAMA_DEFAULT_HOST,
+    OLLAMA_DEFAULT_MODEL,
+    MissingGroqKeyError,
+    get_setting,
+    has_groq_key,
+    resolve_provider_name,
+)
 
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
 SAMPLE_DATA_PATH = ROOT / "data" / "sample"
 
-PAGE_TITLE = "Text-to-SQL Analytics Dashboard"
+PAGE_TITLE = "Text-to-SQL Analytics Agent"
 MAX_HISTORY = 20
 PREVIEW_ROWS = 100
 MAX_UPLOAD_FILES = 20
@@ -69,8 +82,18 @@ STATUS_LABELS = {
     "blocked": ("Blocked by guardrails", "red", ":material/block:"),
     "no_sql": ("No SQL ran: answer not verified", "orange", ":material/report:"),
     "error": ("Error", "red", ":material/error:"),
-    "provider_unavailable": ("Ollama unavailable", "red", ":material/cloud_off:"),
+    "provider_unavailable": ("Provider unavailable", "red", ":material/cloud_off:"),
+    "missing_key": ("Groq key missing", "orange", ":material/key_off:"),
+    "rate_limited": ("Rate limited: wait or check quota", "orange", ":material/hourglass_top:"),
 }
+
+PROVIDER_CHOICES = ("groq", "ollama")
+PROVIDER_LABELS = {"groq": "Groq", "ollama": "Ollama"}
+PROVIDER_OPTION_LABELS = {"groq": "Groq Cloud", "ollama": "Local (Ollama)"}
+RATE_LIMIT_HINT = (
+    "Groq is rate limiting requests. Wait a minute and ask again, or check your quota "
+    "in the Groq console. Local mode (Ollama) has no rate limit."
+)
 
 _ID_LIKE_RE = re.compile(r"(^id$|_id$|[a-z]Id$|^ID$)")
 
@@ -79,15 +102,64 @@ _ID_LIKE_RE = re.compile(r"(^id$|_id$|[a-z]Id$|^ID$)")
 # --------------------------------------------------------------------------- #
 
 
-def load_settings(env_path: Path = ENV_PATH) -> dict[str, str]:
-    """Read Ollama settings from the root .env (real env vars take precedence)."""
+class SafeSecrets:
+    """Read-only, never-raising view over Streamlit secrets.
+
+    ``st.secrets`` raises when no ``secrets.toml`` exists (always the case for a
+    plain local run). This wrapper turns every failure into "not set", exposes
+    only ``get``, and hides its contents from ``repr`` so it cannot leak into
+    logs or error messages. ``source`` lets tests pass a plain dict.
+    """
+
+    def __init__(self, source: Any = None) -> None:
+        self._source = source
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            source = self._source if self._source is not None else st.secrets
+            value = source[key]
+        except Exception:  # missing file, missing key, parse error, ...
+            return default
+        return value if isinstance(value, (str, int, float, bool)) else default
+
+    def __repr__(self) -> str:
+        return "SafeSecrets(<hidden>)"
+
+
+def load_settings(env_path: Path = ENV_PATH, secrets: Any = None) -> dict[str, Any]:
+    """Read settings from env vars / the root .env, then Streamlit secrets.
+
+    Only non-secret values are returned: for Groq just whether a key exists.
+    """
     load_dotenv(env_path, override=False)
+    configured = get_setting("LLM_PROVIDER", secrets).lower()
+    try:
+        default_provider = resolve_provider_name(None, secrets)
+        invalid = ""
+    except ValueError:
+        default_provider, invalid = resolve_provider_name("ollama"), configured
     return {
-        "configured_provider": (os.environ.get("LLM_PROVIDER") or "ollama").strip().lower(),
-        "model": (os.environ.get("OLLAMA_MODEL") or OLLAMA_DEFAULT_MODEL).strip(),
-        "host": (os.environ.get("OLLAMA_HOST") or OLLAMA_DEFAULT_HOST).strip(),
+        "configured_provider": configured,
+        "invalid_provider": invalid,
+        "default_provider": default_provider,
+        "groq_key_present": has_groq_key(secrets),
+        "groq_model": get_setting("GROQ_MODEL", secrets) or GROQ_DEFAULT_MODEL,
+        "model": get_setting("OLLAMA_MODEL", secrets) or OLLAMA_DEFAULT_MODEL,
+        "host": get_setting("OLLAMA_HOST", secrets) or OLLAMA_DEFAULT_HOST,
         "data_path": (os.environ.get("T2SQL_DATA_PATH") or "").strip(),
     }
+
+
+def active_model(choice: str, settings: dict[str, Any]) -> str:
+    return settings["groq_model"] if choice == "groq" else settings["model"]
+
+
+def item_status(result: AgentResult) -> str:
+    """Display status for a finished agent run (rate limits get their own label)."""
+    status = effective_status(result.status, result.sql_attempts)
+    if status == "error" and getattr(result, "error_kind", None) == "rate_limit":
+        return "rate_limited"
+    return status
 
 
 def default_data_path(settings: dict[str, str]) -> Path:
@@ -442,7 +514,7 @@ def build_history_item(
         "question": result.question,
         "provider": provider_label,
         "model": model,
-        "status": effective_status(result.status, result.sql_attempts),
+        "status": item_status(result),
         "answer": scrub(result.answer, host),
         "error": scrub(result.error, host) if result.error else None,
         "sql": sql,
@@ -511,42 +583,53 @@ def append_history(history: list[dict[str, Any]], item: dict[str, Any], limit: i
 # Session state: provider, catalog, agent
 # --------------------------------------------------------------------------- #
 
-PROVIDER_LABEL = "Ollama"
-
-
 def init_state() -> None:
     ss = st.session_state
     ss.setdefault("history", [])
     ss.setdefault("query_index", 0)
     ss.setdefault("pending_question", None)
-    ss.setdefault("ollama_status", None)
+    ss.setdefault("provider_status", None)
 
 
-def get_provider(settings: dict[str, str]):
-    """One OllamaProvider per session (rebuilt if model/host change)."""
-    from src.providers import OllamaProvider  # looked up at call time (tests patch it)
+def get_provider(choice: str, settings: dict[str, Any], secrets: Any = None):
+    """One provider per session, rebuilt when the choice or its settings change.
 
-    key = (settings["model"], settings["host"])
+    Raises ``MissingGroqKeyError`` when Groq is chosen without a key. The
+    provider lives in server-side session state only; ``GroqProvider`` never
+    keeps the key itself (only its SDK client does) and hides it from repr.
+    """
+    from src import providers  # looked up at call time (tests patch the classes)
+
+    if choice == "groq":
+        key = ("groq", settings["groq_model"], settings["groq_key_present"])
+    else:
+        key = ("ollama", settings["model"], settings["host"])
     cached = st.session_state.get("provider")
     if cached is not None and cached[0] == key:
         return cached[1]
-    provider = OllamaProvider(model=settings["model"], host=settings["host"])
+    st.session_state["provider"] = None
+    st.session_state["provider_status"] = None
+    if choice == "groq":
+        if not settings["groq_key_present"]:
+            raise MissingGroqKeyError()
+        provider = providers.GroqProvider(model=settings["groq_model"], secrets=secrets)
+    else:
+        provider = providers.OllamaProvider(model=settings["model"], host=settings["host"])
     st.session_state["provider"] = (key, provider)
-    st.session_state["ollama_status"] = None
     return provider
 
 
-def check_ollama(provider, host: str, force: bool = False) -> str | None:
-    """Return None when Ollama and the model are ready, else a readable reason."""
-    status = st.session_state.get("ollama_status")
-    if status is not None and not force:
+def check_provider(provider, host: str | None, force: bool = False) -> str | None:
+    """Return None when the provider and its model are ready, else a readable reason."""
+    status = st.session_state.get("provider_status")
+    if status is not None and not force and status.get("provider") is provider:
         return status["problem"]
     try:
         problem = provider.check_ready()
     except Exception as exc:  # never let a readiness probe crash the page
-        problem = f"Could not check Ollama: {type(exc).__name__}: {exc}"
+        problem = f"Could not check the {PROVIDER_LABELS.get(provider.name, 'model')} provider: {type(exc).__name__}: {exc}"
     problem = scrub(problem, host) if problem else None
-    st.session_state["ollama_status"] = {"problem": problem, "checked": time.time()}
+    st.session_state["provider_status"] = {"problem": problem, "checked": time.time(), "provider": provider}
     return problem
 
 
@@ -627,14 +710,19 @@ def get_agent(bundle: dict[str, Any], provider) -> SQLAgent:
     return bundle["agent"]
 
 
-def run_question(question: str, bundle: dict[str, Any], provider, settings: dict[str, str]) -> dict[str, Any]:
-    """Send one question through the existing agent loop and snapshot the result."""
+def run_question(question: str, bundle: dict[str, Any], provider, settings: dict[str, Any]) -> dict[str, Any]:
+    """Send one question through the shared agent loop and snapshot the result."""
     ss = st.session_state
     ss["query_index"] += 1
     qi = ss["query_index"]
-    common = {"query_index": qi, "question": question, "provider_label": PROVIDER_LABEL, "model": settings["model"]}
+    choice = provider.name
+    label, model = PROVIDER_LABELS.get(choice, choice), active_model(choice, settings)
+    host = settings["host"] if choice == "ollama" else None
+    common = {"query_index": qi, "question": question, "provider_label": label, "model": model}
 
-    problem = check_ollama(provider, settings["host"], force=True)
+    # A local server can go away between questions, so Ollama is re-checked
+    # every time. Groq errors (rate limits, auth, ...) surface from the call itself.
+    problem = check_provider(provider, host, force=choice == "ollama")
     if problem:
         return build_error_item(status="provider_unavailable", message=problem, **common)
 
@@ -643,20 +731,18 @@ def run_question(question: str, bundle: dict[str, Any], provider, settings: dict
     try:
         result = get_agent(bundle, provider).ask(question)
     except Exception as exc:
-        return build_error_item(
-            status="error", message=scrub(f"{type(exc).__name__}: {exc}", settings["host"]), **common
-        )
+        return build_error_item(status="error", message=scrub(f"{type(exc).__name__}: {exc}", host), **common)
 
     executed = recorder.result_for(result.final_sql)
     df = query_result_to_df(executed.columns, executed.rows) if executed is not None else None
     return build_history_item(
         result,
         query_index=qi,
-        provider_label=PROVIDER_LABEL,
-        model=settings["model"],
+        provider_label=label,
+        model=model,
         df=df,
         truncated=bool(executed is not None and executed.truncated),
-        host=settings["host"],
+        host=host,
     )
 
 
@@ -671,8 +757,8 @@ def _submit_from_form() -> None:
     _queue_question(st.session_state.get("question_input", ""))
 
 
-def _recheck_ollama() -> None:
-    st.session_state["ollama_status"] = None
+def _recheck_provider() -> None:
+    st.session_state["provider_status"] = None
 
 
 def _clear_history() -> None:
@@ -687,20 +773,60 @@ def _clear_history() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def render_sidebar_provider(settings: dict[str, str], problem: str | None) -> None:
+def render_provider_choice(settings: dict[str, Any]) -> str:
+    """Provider radio. The user's selection wins over LLM_PROVIDER and key detection."""
     st.subheader("LLM provider")
-    st.markdown("**Ollama** (local only)")
-    if settings["configured_provider"] != "ollama":
+    default = settings["default_provider"]
+    choice = st.radio(
+        "Provider",
+        PROVIDER_CHOICES,
+        index=PROVIDER_CHOICES.index(default) if default in PROVIDER_CHOICES else 1,
+        format_func=lambda c: PROVIDER_OPTION_LABELS[c],
+        key="provider_choice",
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    if settings["invalid_provider"]:
         st.warning(
-            f"LLM_PROVIDER is '{settings['configured_provider'][:40]}' in .env. "
-            "This dashboard always uses Ollama; the CLI still honours LLM_PROVIDER."
+            f"LLM_PROVIDER '{settings['invalid_provider'][:40]}' is not recognised "
+            "(use groq, ollama or local). Defaulting to local mode."
         )
-    if problem:
-        st.error(problem, icon=":material/cloud_off:")
+    return choice
+
+
+def provider_state(choice: str, problem: str | None) -> str:
+    """One of: groq_ready, groq_key_missing, groq_error, local_ready, local_unavailable."""
+    if choice == "groq":
+        if problem == GROQ_KEY_MISSING_MESSAGE:
+            return "groq_key_missing"
+        return "groq_error" if problem else "groq_ready"
+    return "local_unavailable" if problem else "local_ready"
+
+
+def render_sidebar_provider(choice: str, settings: dict[str, Any], problem: str | None) -> None:
+    state = provider_state(choice, problem)
+    if state == "groq_ready":
+        st.success("Cloud / Groq mode · Ready", icon=":material/cloud_done:")
+    elif state == "groq_key_missing":
+        st.warning(
+            "Groq key missing. Add GROQ_API_KEY to Streamlit secrets (cloud) or .env (local), "
+            "or switch to Local (Ollama).",
+            icon=":material/key_off:",
+        )
+    elif state == "groq_error":
+        st.error(f"Cloud / Groq mode · {problem}", icon=":material/cloud_off:")
+    elif state == "local_ready":
+        st.success("Local mode · Ready (server reachable, model available)", icon=":material/check_circle:")
     else:
-        st.success("Server reachable, model available", icon=":material/check_circle:")
-    st.caption(f"Model: `{settings['model']}`  \nHost: `{safe_display_host(settings['host'])}`")
-    st.button("Re-check Ollama", on_click=_recheck_ollama, width="stretch")
+        st.error(f"Local provider unavailable. {problem}", icon=":material/cloud_off:")
+    if choice == "groq":
+        st.caption(f"Model: `{settings['groq_model']}`  \nRequests go to Groq Cloud.")
+    else:
+        st.caption(
+            f"Model: `{settings['model']}`  \nHost: `{safe_display_host(settings['host'])}`  \n"
+            "Requests stay on this machine."
+        )
+    st.button("Re-check provider", on_click=_recheck_provider, width="stretch")
 
 
 def render_sidebar_tables(bundle: dict[str, Any]) -> None:
@@ -719,13 +845,18 @@ def render_sidebar_tables(bundle: dict[str, Any]) -> None:
         st.warning(f"Skipped upload: {skipped}")
 
 
-def render_kpis(bundle: dict[str, Any], settings: dict[str, str], history: list[dict[str, Any]]) -> None:
+def render_kpis(bundle: dict[str, Any], choice: str, settings: dict[str, Any], history: list[dict[str, Any]]) -> None:
     n_tables, n_rows = dataset_totals(bundle.get("overview") or [])
     last = history[-1] if history else None
     cols = st.columns(4)
     cols[0].metric("Total Mounted Tables", f"{n_tables:,}" if n_tables else EMPTY, border=True)
     cols[1].metric("Total Rows Across Dataset", f"{n_rows:,}" if n_tables else EMPTY, border=True)
-    cols[2].metric("Active Provider", PROVIDER_LABEL, help=f"Model: {settings['model']}", border=True)
+    cols[2].metric(
+        "Active Provider",
+        PROVIDER_LABELS[choice],
+        help=f"Model: {active_model(choice, settings)} ({'cloud' if choice == 'groq' else 'local'})",
+        border=True,
+    )
     cols[3].metric(
         "Last Query Latency",
         format_latency(last["latency_ms"]) if last else EMPTY,
@@ -848,8 +979,10 @@ def render_result(item: dict[str, Any], nested: bool = False) -> None:
     st.markdown(f"{_status_line(item)} &nbsp; {item['question']}")
     if item["status"] == "no_sql":
         st.warning(NO_SQL_MESSAGE, icon=":material/report:")
+    if item["status"] == "rate_limited":
+        st.warning(RATE_LIMIT_HINT, icon=":material/hourglass_top:")
     if item["error"]:
-        if item["status"] in {"success", "partial", "no_sql"}:
+        if item["status"] in {"success", "partial", "no_sql", "rate_limited", "missing_key"}:
             st.warning(item["error"])
         else:
             st.error(item["error"])
@@ -953,19 +1086,27 @@ def render_history(history: list[dict[str, Any]]) -> None:
 def main() -> None:
     st.set_page_config(page_title=PAGE_TITLE, layout="wide", page_icon=":material/query_stats:")
     init_state()
-    settings = load_settings()
+    secrets = SafeSecrets()
+    settings = load_settings(secrets=secrets)
     ss = st.session_state
-
-    provider = None
-    try:
-        provider = get_provider(settings)
-        problem = check_ollama(provider, settings["host"])
-    except Exception as exc:  # e.g. the ollama package is missing
-        problem = scrub(f"Could not start the Ollama client: {type(exc).__name__}: {exc}", settings["host"])
 
     with st.sidebar:
         st.title("Settings")
-        render_sidebar_provider(settings, problem)
+        choice = render_provider_choice(settings)
+
+    provider = None
+    host = settings["host"] if choice == "ollama" else None
+    try:
+        provider = get_provider(choice, settings, secrets)
+        problem = check_provider(provider, host)
+    except MissingGroqKeyError:
+        problem = GROQ_KEY_MISSING_MESSAGE
+    except Exception as exc:  # e.g. an SDK package is missing
+        name = PROVIDER_LABELS[choice]
+        problem = scrub(f"Could not start the {name} client: {type(exc).__name__}: {exc}", host)
+
+    with st.sidebar:
+        render_sidebar_provider(choice, settings, problem)
         st.divider()
         st.subheader("Data")
         uploads = st.file_uploader(
@@ -986,12 +1127,13 @@ def main() -> None:
         st.button("Clear history and conversation", on_click=_clear_history, width="stretch")
 
     st.title(PAGE_TITLE)
-    st.caption("Local Ollama writes the SQL · sqlglot guardrails approve it · DuckDB runs it read-only")
+    writer = "Groq Cloud" if choice == "groq" else "Local Ollama"
+    st.caption(f"{writer} writes the SQL · sqlglot guardrails approve it · DuckDB runs it read-only")
     kpi_slot = st.container()
 
     if bundle.get("error"):
         with kpi_slot:
-            render_kpis(bundle, settings, ss["history"])
+            render_kpis(bundle, choice, settings, ss["history"])
         st.warning(bundle["error"], icon=":material/database_off:")
         for skipped in bundle.get("skipped", []):
             st.caption(f"Skipped upload: {skipped}")
@@ -1004,19 +1146,21 @@ def main() -> None:
     pending = ss.get("pending_question")
     ss["pending_question"] = None
     if pending:
+        label, model = PROVIDER_LABELS[choice], active_model(choice, settings)
         if provider is None:
             ss["query_index"] += 1
             item = build_error_item(
-                query_index=ss["query_index"], question=pending, provider_label=PROVIDER_LABEL,
-                model=settings["model"], status="provider_unavailable", message=problem or "Ollama unavailable.",
+                query_index=ss["query_index"], question=pending, provider_label=label, model=model,
+                status="missing_key" if problem == GROQ_KEY_MISSING_MESSAGE else "provider_unavailable",
+                message=problem or f"{label} is unavailable.",
             )
         else:
-            with st.spinner(f"Ollama ({settings['model']}) is writing SQL and DuckDB is running it..."):
+            with st.spinner(f"{label} ({model}) is writing SQL and DuckDB is running it..."):
                 item = run_question(pending, bundle, provider, settings)
         append_history(ss["history"], item)
 
     with kpi_slot:
-        render_kpis(bundle, settings, ss["history"])
+        render_kpis(bundle, choice, settings, ss["history"])
 
     if ss["history"]:
         st.divider()

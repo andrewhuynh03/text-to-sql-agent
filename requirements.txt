@@ -3,6 +3,7 @@ sqlglot
 pytest
 python-dotenv
 ollama
+groq
 pandas
 plotly
 streamlit

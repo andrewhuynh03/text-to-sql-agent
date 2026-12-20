@@ -270,12 +270,11 @@ def test_resolve_provider_name_defaults_to_ollama(monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["anthropic", "openai", "gpt"])
-def test_only_ollama_is_supported(monkeypatch, name):
-    monkeypatch.delenv("LLM_PROVIDER", raising=False)
-    with pytest.raises(ValueError, match="only supports 'ollama'"):
+def test_unknown_providers_are_rejected(monkeypatch, name):
+    with pytest.raises(ValueError, match="Use 'groq', 'ollama' or 'local'"):
         resolve_provider_name(name)
     monkeypatch.setenv("LLM_PROVIDER", name)
-    with pytest.raises(ValueError, match="only supports 'ollama'"):
+    with pytest.raises(ValueError, match="Unknown LLM provider"):
         resolve_provider_name()
 
 
@@ -286,6 +285,7 @@ def test_make_provider_builds_ollama_with_default_model(monkeypatch):
     assert isinstance(p, OllamaProvider) and p.name == "ollama"
     assert p.model == "qwen3.5:9b" and p.host == "http://localhost:11434"
     assert providers.make_provider("ollama", client=FakeOllamaClient(), model="m").model == "m"
+    assert isinstance(providers.make_provider("local", client=FakeOllamaClient()), OllamaProvider)
     assert not hasattr(providers, "AnthropicProvider")
 
 
@@ -406,7 +406,7 @@ def test_cli_defaults_to_ollama_without_provider_flag(catalog, table, tmp_path, 
     assert "provider ollama" in capsys.readouterr().out
 
 
-def test_cli_rejects_other_providers(catalog, monkeypatch, capsys):
+def test_cli_rejects_unknown_providers(catalog, monkeypatch, capsys):
     import main as cli
 
     monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
@@ -415,4 +415,16 @@ def test_cli_rejects_other_providers(catalog, monkeypatch, capsys):
     assert exc.value.code == 2
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     assert cli.main(["--data", str(catalog.data_path), "-q", "x"]) == 2
-    assert "only supports 'ollama'" in capsys.readouterr().err
+    assert "Unknown LLM provider 'anthropic'" in capsys.readouterr().err
+
+
+def test_cli_accepts_local_alias(catalog, table, tmp_path, monkeypatch, capsys):
+    import main as cli
+    import src.agent as agent_mod
+
+    monkeypatch.setattr(cli, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(agent_mod, "LOG_DIR", tmp_path / "logs")
+    client = FakeOllamaClient([reply("No SQL needed.")])
+    _patch_provider(monkeypatch, client)
+    cli.main(["--provider", "local", "--data", str(catalog.data_path), "-q", "hi"])
+    assert "provider ollama" in capsys.readouterr().out

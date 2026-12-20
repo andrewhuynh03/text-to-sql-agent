@@ -1,8 +1,9 @@
-"""Self-correcting Text-to-SQL agent backed by a local Ollama model.
+"""Self-correcting Text-to-SQL agent with a provider-agnostic tool loop.
 
 A manual tool-calling loop with explicit conversation state. No agent framework.
-The model backend is ``src.providers.OllamaProvider`` (a local Ollama server);
-the loop, tools and safety rules live here and do not depend on the model.
+The model backend is a provider from ``src.providers`` (Groq Cloud or a local
+Ollama server). The model only proposes tool calls; this loop executes them,
+and the tools and safety rules here are the same for every provider.
 
 Per user question:
   * The model may call ``list_tables``, ``get_table_schema`` and ``run_sql``.
@@ -33,6 +34,7 @@ from typing import Any
 from src.db import DataCatalog, UnknownTableError
 from src.guardrails import DEFAULT_MAX_ROWS, validate_sql
 from src.providers import (  # noqa: F401  (re-exported for callers and tests)
+    GROQ_DEFAULT_MODEL,
     OLLAMA_DEFAULT_MODEL as DEFAULT_MODEL,
     ModelTurn,
     ProviderError,
@@ -122,17 +124,23 @@ TOOLS: list[dict[str, Any]] = [
 # Structured JSONL logging
 # --------------------------------------------------------------------------- #
 
-_SECRET_PATTERNS = [
+_TOKEN_PATTERNS = [
+    re.compile(r"gsk_[A-Za-z0-9]{8,}"),  # Groq API keys
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"(?i)(api[_-]?key|auth[_-]?token|authorization|x-api-key)(\s*[:=]\s*)(?:bearer\s+)?(\S+)"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"),
 ]
+_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(api[_-]?key|auth[_-]?token|authorization|x-api-key)(\s*[:=]\s*)(?:bearer\s+)?(\S+)"
+)
 
 
 def redact(value: Any) -> Any:
     """Recursively scrub anything that looks like a credential."""
     if isinstance(value, str):
-        out = _SECRET_PATTERNS[0].sub("[REDACTED]", value)
-        return _SECRET_PATTERNS[1].sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", out)
+        out = value
+        for pattern in _TOKEN_PATTERNS:
+            out = pattern.sub("[REDACTED]", out)
+        return _ASSIGNMENT_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", out)
     if isinstance(value, dict):
         return {k: redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -209,6 +217,7 @@ class AgentResult:
     output_tokens: int = 0
     total_tokens: int = 0
     error: str | None = None
+    error_kind: str | None = None  # provider error category, e.g. "rate_limit"
 
     @property
     def final_sql(self) -> str | None:
@@ -229,9 +238,9 @@ class AgentResult:
 class SQLAgent:
     """Manual tool-calling loop over a ``DataCatalog``.
 
-    ``provider`` is an ``OllamaProvider`` instance, or ``None`` / ``"ollama"`` to
-    build one from ``model`` and the ``OLLAMA_*`` settings. ``client`` is an
-    optional pre-built ``ollama.Client`` (used by tests).
+    ``provider`` is a provider instance (``GroqProvider`` / ``OllamaProvider``),
+    or ``None`` / a provider name to build one through ``make_provider``.
+    ``client`` is an optional pre-built SDK client (used by tests).
     """
 
     def __init__(
@@ -373,6 +382,12 @@ class SQLAgent:
         }, False
 
     def _execute_tool(self, name: str, tool_input: Any, state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if isinstance(tool_input, str):
+            # The model sent arguments that are not valid JSON. Nothing runs.
+            return {
+                "error": f"Tool arguments for {name} were not valid JSON: {tool_input[:200]!r}. "
+                "Call the tool again with a JSON object, for example {\"sql\": \"SELECT ...\"}."
+            }, True
         if not isinstance(tool_input, dict):
             return {"error": f"Tool input for {name} must be a JSON object."}, True
         if name == "list_tables":
@@ -402,6 +417,7 @@ class SQLAgent:
         answer = ""
         status = "error"
         error: str | None = None
+        error_kind: str | None = None
         log = self.logger.log
 
         log("user_question", question_number=qn, question=question)
@@ -499,7 +515,9 @@ class SQLAgent:
                     error = f"Unexpected stop_reason: {turn.stop_reason}"
                 break
         except ProviderError as exc:
-            error = str(exc)
+            error = redact(str(exc))
+            error_kind = getattr(exc, "kind", None)
+            log("provider_error", question_number=qn, error_kind=error_kind, error=error)
 
         attempts: list[SqlAttempt] = state["attempts"]
         # A retry is any attempt made right after a failed one.
@@ -525,6 +543,7 @@ class SQLAgent:
             output_tokens=totals["output"],
             total_tokens=sum(totals.values()),
             error=error,
+            error_kind=error_kind,
         )
         log(
             "final_answer",
