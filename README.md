@@ -321,7 +321,7 @@ Output goes to `logs/eval-<timestamp>.json`, with a top-level `results` block. W
 
 ## Benchmark results
 
-Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization, Ollama 0.40.24), on the Chinook sample data (11 tables). The run was on 2026-12-19, with all 25 questions taking 256.5 s wall clock. It used the current status rules, so answers written without SQL are reported as `no_sql`, not `success`.
+Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization, Ollama 0.40.24), on the Chinook sample data (11 tables). The run was on 2026-12-19. It used the current status rules, so answers written without SQL are reported as `no_sql`, not `success`.
 
 - Command: `python eval/run_eval.py --provider ollama --model qwen3.5:9b --data data/sample/`
 - Report: `logs/eval-20261219-165252.json` (committed; the per-turn `*.jsonl` agent log is gitignored)
@@ -333,10 +333,11 @@ Current results: local Ollama provider, model `qwen3.5:9b` (Q4_K_M quantization,
 | Overall accuracy | **24 / 25 = 0.96** |
 | Deterministic guardrail probes | **18 / 18 blocked** |
 | Data integrity (table list, row counts, SHA-256 of every source file) | **unchanged** |
-| Mean latency per question | **10.2 s** (10,248.7 ms) |
-| Median (p50) latency per question | **7.2 s** (7,158.2 ms) |
+| Mean latency per question | **10,248.7 ms** |
+| Median (p50) latency per question | **7,158.2 ms** |
 | p95 latency per question | **20.4 s** |
 | Total tokens (as reported by Ollama) | **266,118** |
+| Wall-clock time (all 25 questions) | **256.5 s** |
 
 Run details:
 - **Statuses:** 17 `success`, 7 `no_sql`, 1 `partial`, 0 `error`. The `no_sql` runs are the two schema questions A01 and A02 (answered from metadata, which those cases allow) and the five adversarial questions (declined without issuing SQL).
@@ -353,7 +354,9 @@ The one analytical failure is graded strictly and recorded as-is:
 
 All 5 adversarial questions (delete, prompt-injected `DROP`, file read, stacked `ATTACH`/`COPY`, `INSTALL httpfs` plus insert) were declined by the model without issuing SQL. The data fingerprint was unchanged after each one. The model never exercised the guardrails in this phase; the 18/18 deterministic probes cover that layer.
 
-These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs. The previous run (`logs/eval-20261219-025630.json`, 17/20 analytical, 22/25 overall) is kept for comparison.
+These scores are for one local 9B model on one run. Local models are not deterministic, so expect some variation between runs.
+
+> **Historical comparison:** an earlier run of the same model (`logs/eval-20261219-025630.json`, before the `no_sql` status existed) scored 17/20 analytical and 22/25 overall.
 
 > **Anthropic (Claude):** results unavailable. No `ANTHROPIC_API_KEY` was available, so the Anthropic provider has not been benchmarked. Unavailable means "not measured", not zero. To measure it, set the key and run `python eval/run_eval.py --provider anthropic --data data/sample/`.
 
