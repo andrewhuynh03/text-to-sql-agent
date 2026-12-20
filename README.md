@@ -1,6 +1,6 @@
 # Text-to-SQL Data Analyst Agent with Read-Only Guardrails
 
-> Live Demo: [Add Streamlit Cloud URL here]
+> Live Demo: https://text-to-sql-dashboard.streamlit.app/
 >
 > Demo GIF: [Add demo GIF or screen recording here]
 
@@ -8,7 +8,7 @@ Ask questions about data files in plain English. An LLM explores the schema, wri
 
 The agent runs on either of two model providers, behind one shared tool loop:
 
-- **Groq Cloud** (`llama-3.3-70b-versatile` by default) for the public Streamlit demo, or whenever a `GROQ_API_KEY` is configured.
+- **Groq Cloud** (`openai/gpt-oss-20b` by default) for the public Streamlit demo, or whenever a `GROQ_API_KEY` is configured.
 - **Local Ollama** (`qwen3.5:9b` by default), with no API key, where requests never leave your machine.
 
 Features:
