@@ -12,7 +12,7 @@ Ask questions about local data files in plain English. An LLM explores the schem
 - Writes structured JSONL logs for every model turn, tool call, guardrail decision, token count and final status.
 - Includes a reproducible benchmark: 20 analytical questions and 5 adversarial ones.
 
-Built with plain Python and only `anthropic`, `ollama`, `duckdb`, `sqlglot`, `pytest` and `python-dotenv`. It uses no agent frameworks, ORMs or vector stores.
+Built with plain Python and only `anthropic`, `ollama`, `duckdb`, `sqlglot`, `pytest` and `python-dotenv`. It uses no agent frameworks, ORMs or vector stores. The optional local dashboard adds `streamlit`, `pandas` and `plotly`; see [Streamlit dashboard](#streamlit-dashboard-local-only-ollama).
 
 ## Architecture
 
@@ -44,9 +44,11 @@ The "Claude Messages API" box is pluggable: with `--provider ollama`, the same l
 | `src/agent.py` | `SQLAgent`: provider-agnostic tool loop, retry budget, status derivation and JSONL logging |
 | `src/providers.py` | `AnthropicProvider` / `OllamaProvider`: request building and response normalization only |
 | `main.py` | CLI: one-shot or interactive mode, `--provider`, plus `--list-tables` |
+| `app.py` | Local Streamlit dashboard (Ollama only): UI over the same catalog, agent and guardrails |
+| `src/charts.py` | `auto_build_chart()`: deterministic Plotly charts chosen from result dtypes |
 | `scripts/fetch_sample_data.py` | Downloads Chinook and exports every table to CSV |
 | `eval/test_suite.json`, `eval/run_eval.py` | Benchmark suite and runner |
-| `tests/` | Guardrail, agent-loop, Ollama-provider and evaluator tests (fully offline; no API key or Ollama server) |
+| `tests/` | Guardrail, agent-loop, Ollama-provider, evaluator, chart and dashboard tests (fully offline; no API key or Ollama server) |
 
 ## Design decisions
 
@@ -184,6 +186,62 @@ Exit codes: `0` success, `1` the question did not succeed, `2` bad data path or 
 - CSV, Parquet and JSON are mounted with DuckDB's `read_csv` / `read_parquet` / `read_json` relation APIs. Every table in a `.sqlite` file is mounted through DuckDB's `sqlite_scan` in trusted setup code. If the sqlite extension cannot load (for example offline), the tables are copied in via Python's `sqlite3`.
 - The model only ever sees table names, column types and up to 3 sample rows, never file paths.
 
+## Streamlit dashboard (local only, Ollama)
+
+`app.py` is a wide-screen analytics dashboard over the same agent, guardrails and catalog. **It always uses Ollama**, and it is meant to run on your own machine.
+
+> **Streamlit Community Cloud cannot reach a local Ollama server.** A cloud deployment has no route to `http://localhost:11434` on your computer, so the dashboard would load but could not answer questions. Run it locally. A remote Ollama server would only work if you expose it deliberately; that is not supported or recommended here.
+
+### Start it
+
+1. Start Ollama and pull a tool-calling model (see [Local models with Ollama](#local-models-with-ollama)), for example `ollama pull qwen3.5:9b`.
+2. Put the settings in the project-root `.env` (environment variables win over `.env`):
+   ```
+   LLM_PROVIDER=ollama
+   OLLAMA_MODEL=qwen3.5:9b
+   OLLAMA_HOST=http://localhost:11434
+   # Optional: folder mounted when nothing is uploaded (default data/sample)
+   # T2SQL_DATA_PATH=data/sample
+   ```
+   The dashboard ignores `LLM_PROVIDER` (it warns if it is not `ollama`); the CLI still honours it.
+3. Install the dependencies and run:
+   ```bash
+   .venv/Scripts/python -m pip install -r requirements.txt   # Windows; includes streamlit, pandas, plotly
+   .venv/Scripts/streamlit run app.py                        # or: streamlit run app.py
+   ```
+   Streamlit prints a local URL (default http://localhost:8501).
+
+### What it shows
+
+- **Sidebar:** Ollama status (server reachable and model pulled, or the exact problem with a fix), the model name, a re-check button, uploads of `.csv`, `.parquet`, `.json` and `.sqlite` files, and an overview of the mounted tables.
+- **KPI strip:** total mounted tables, total rows across the dataset, active provider, and the last query's latency (`—` before the first question).
+- **Database Explorer:** one tab per mounted table with its row and column counts, a schema summary, column names and DuckDB types, three sample rows, and a 100-row interactive preview. Previews go through `validate_sql` like any other query.
+- **Question bar** plus three sample questions generated from the discovered schema (a date trend, a top 5 by a metric, a row count; generic table-name prompts when metadata is thin). Clicking one submits it through the normal path.
+- **SQL panel:** the normalized SQL that ran, shown with `st.code`; **Read-Only Verified** only when that exact SQL passed every sqlglot guardrail; the guardrail type, retries, SQL attempts (out of 3), end-to-end latency and DuckDB time. Rejected SQL is shown as generated, marked "Not verified", with the guardrail reason.
+- **Results panel:** the result table, a single headline number for scalar results, and a CSV download.
+- **One-click charts:** a **Generate Chart** toggle appears when a result has more than one row and at least one numeric column. Chart type (Auto, Bar, Line, Pie, Scatter) and X/Y selectors are kept per result.
+- **Session history:** the last 20 questions with SQL, status, retries, latency, the result table and chart settings. Historical SQL is never re-run.
+
+### Charting behaviour
+
+Charts come only from `src/charts.py` (`auto_build_chart`), which picks a chart from the result's column types. The model never writes plotting code, and no model output is executed as Python.
+
+- **Auto:** a date plus a number gives a line chart sorted by date. A text column plus a number gives a bar chart, with duplicate categories summed, sorted highest first and capped at 25. Two numbers and nothing else give a scatter chart. Empty, one-row, scalar and all-text results give no chart.
+- **Manual types** honour valid X/Y choices and otherwise fall back to a fixed default. When nothing fits, the dashboard says "No compatible chart could be created for this result."
+- Dates arrive from DuckDB as ISO text; a column counts as a date only if every value is strict ISO-8601. Other strings are never parsed as dates.
+- ID-like columns (`id`, `*_id`, `*Id`) are used as the metric only when no other number exists.
+
+### Uploads
+
+Uploaded files are written to a private temporary folder under generated names: the extension must be on the allowlist, and the stem is sanitized, so an uploaded file name never chooses a filesystem path. Uploads replace the default data while they are present. The catalog is mounted with the same sandbox as the CLI (`allowed_paths` limited to those files, configuration locked).
+
+### Dashboard limitations
+
+- Local, single-user tool: no authentication, and each browser session holds its own DuckDB connection and conversation.
+- Answers take as long as your local model does (about 20 s per question for `qwen3.5:9b` on the development machine); a spinner shows while it works.
+- Results are capped by the guardrail row limit (50 rows), so charts show at most that many rows.
+- Temporary upload folders are removed when you switch data, but not when the Streamlit server is killed.
+
 ## Guardrails
 
 `src/guardrails.py` runs these checks in order. The first failure rejects the query, and nothing is executed during validation.
@@ -319,6 +377,8 @@ All tests run offline:
   - settings from `.env`;
   - the CLI and evaluator wiring.
 - `tests/test_agent.py` drives the real loop with a scripted fake client. It checks discovery, exact error feedback, self-correction, the attempt cap, guardrail blocking without execution, parallel tool results, refusal and turn limits, log contents and key redaction.
+- `tests/test_charts.py` checks chart selection: line for dates, bar for categories (sorted, capped at 25), scatter for two numbers, manual overrides, safe fallbacks for invalid columns, `None` for empty/scalar/non-numeric results, and that the input DataFrame is never modified.
+- `tests/test_app.py` checks the dashboard helpers (upload name sanitizing, sample prompts, result identifiers, Read-Only Verified logic, history) and runs the whole page headlessly with Streamlit's `AppTest` and a scripted fake Ollama provider: startup, a missing Ollama server, a full question with chart controls, and a guardrail rejection.
 - `tests/test_eval.py` checks the suite (exactly 20 + 5 cases, no dataset identifiers), SQL feature detection, answer checks, grading, attack probes, and the missing-credentials path.
 
 ## Security limitations
@@ -329,4 +389,4 @@ All tests run offline:
 - **Data goes to the model.** With the `anthropic` provider, sample rows and query results are sent to the Anthropic API, so don't point the agent at data you are not allowed to share with it. With the `ollama` provider, they stay on the machine running the Ollama server (check `OLLAMA_HOST` if that server is remote).
 - **Prompt injection through data.** Text stored in the dataset reaches the model as tool output. It cannot cause writes or file access (the guardrails and sandbox enforce that), but it could mislead an answer.
 - **Grading is structural, not ground truth.** The benchmark checks that the agent ran valid SQL of the right shape, plus a few exact facts from the catalog. It does not compare every analytical answer to a stored expected value, because the suite is dataset-agnostic by design.
-- **Single-user CLI.** There is no authentication or multi-tenant isolation.
+- **Single-user CLI and local dashboard.** There is no authentication or multi-tenant isolation. Do not expose the Streamlit server to a network you do not trust.
